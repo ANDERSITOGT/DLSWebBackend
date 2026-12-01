@@ -1,4 +1,3 @@
-import os from "os";
 import path from "path";
 import type { PrismaClient } from "@prisma/client";
 
@@ -182,20 +181,161 @@ export type ResultadoExtraccion = {
 };
 
 /**
- * Ejecuta tesseract.js (spa+eng) sobre un buffer de imagen en memoria.
- * Usa reconocimiento one-shot (sin worker persistente) para no retener
- * recursos entre requests; la primera llamada descarga/compila el modelo.
+ * Tiempo máximo que un escaneo puede ocupar un worker del pool.
+ * Pasado este umbral se aborta con `OcrTimeoutError` para no encolar
+ * peticiones detrás de un reconocimiento patológico (imagen enorme, modelo
+ * corrupto, worker colgado). El resto de la API sigue respondiendo porque
+ * el pool tiene 2 workers y la cola es FIFO.
+ */
+const TIMEOUT_ESCANEO_MS = 30_000;
+
+/** Número de workers persistentes del pool (1–2 recomendado: CPU-bound). */
+const WORKERS_OCR = 2;
+
+/**
+ * Directorio de caché de los modelos de idioma.
+ *
+ * Se ubica **dentro del proyecto** (`.cache/tesseract`) y no en `os.tmpdir()`
+ * porque `/tmp` no es persistente en contenedores: en cada cold start se
+ * volvían a descargar `spa+eng` (~15–20 MB) desde internet. Si no hay red al
+ * arrancar, el OCR fallaba con 500.
+ *
+ * Se puede sobreescribir con la variable de entorno `TESSERACT_CACHE_DIR`
+ * (útil en Railway para apuntarlo a un volumen persistente).
+ */
+const CACHE_DIR_TESSERACT =
+  process.env.TESSERACT_CACHE_DIR || path.join(process.cwd(), ".cache", "tesseract");
+
+/** Error controlado cuando el OCR excede `TIMEOUT_ESCANEO_MS`. */
+export class OcrTimeoutError extends Error {
+  constructor(public readonly ms: number) {
+    super(`El OCR excedió el tiempo máximo de ${Math.round(ms / 1000)} s.`);
+    this.name = "OcrTimeoutError";
+  }
+}
+
+/**
+ * Importa tesseract.js de forma compatible con `module: Node16`.
+ *
+ * tesseract.js es CommonJS (`module.exports = { ... }` + `export =` en sus
+ * tipos). Al hacer `await import("tesseract.js")` en Node con resolución
+ * Node16, el interop NO expone los named exports (createWorker, createScheduler,
+ * recognize, OEM, PSM, ...) como propiedades propias del namespace: sólo
+ * `default` contiene el objeto real.
+ *
+ * Por eso `const { recognize } = await import("tesseract.js")` daba
+ * `undefined` y el endpoint respondía 500 con:
+ *     TypeError: recognize is not a function
+ */
+async function cargarTesseract(): Promise<typeof import("tesseract.js")> {
+  const mod = await import("tesseract.js");
+  return (mod as unknown as { default?: typeof import("tesseract.js") }).default ?? mod;
+}
+
+type TesseractModule = Awaited<ReturnType<typeof cargarTesseract>>;
+type SchedulerTesseract = ReturnType<TesseractModule["createScheduler"]>;
+
+/**
+ * Pool persistente de workers de Tesseract.
+ *
+ * Reemplaza el `recognize()` one-shot: en vez de arrancar el core y cargar el
+ * modelo `spa+eng` en **cada** request (~2.6–3 s incluso para una imagen
+ * minúscula), se inicializa una sola vez por proceso y se reutiliza. Además
+ * `createScheduler` serializa los trabajos: con 2 workers, como mucho hay 2
+ * reconocimientos en paralelo, evitando picos de RAM/CPU y los 500 esporádicos
+ * por concurrencia que tenía la versión anterior.
+ *
+ * La promesa se memoiza para que dos escaneos simultáneos no levanten dos
+ * pools distintos. Si la inicialización falla, el estado se resetea para
+ * permitir reintentos posteriores.
+ */
+let poolPromise: Promise<SchedulerTesseract> | null = null;
+const workersCreados: unknown[] = [];
+
+async function construirPool(): Promise<SchedulerTesseract> {
+  const tesseract = await cargarTesseract();
+
+  if (
+    typeof tesseract.createScheduler !== "function" ||
+    typeof tesseract.createWorker !== "function"
+  ) {
+    throw new Error(
+      "No se pudo inicializar el motor OCR: 'createScheduler'/'createWorker' no están disponibles en tesseract.js."
+    );
+  }
+
+  const scheduler = tesseract.createScheduler();
+  const logger = () => {
+    /* silencioso: evitar ruido en logs de producción */
+  };
+
+  for (let i = 0; i < WORKERS_OCR; i++) {
+    const worker = await tesseract.createWorker(IDIOMAS, undefined, {
+      cachePath: CACHE_DIR_TESSERACT,
+      logger,
+      errorHandler: (err: unknown) => {
+        // El worker no debe tumbar el proceso Node ante un error puntual.
+        console.error("[ocrService] error en worker de tesseract:", err);
+      },
+    });
+    scheduler.addWorker(worker);
+    workersCreados.push(worker);
+  }
+
+  return scheduler;
+}
+
+/** Devuelve el pool de workers, inicializándolo la primera vez. */
+export function obtenerPoolOcr(): Promise<SchedulerTesseract> {
+  if (!poolPromise) {
+    poolPromise = construirPool().catch((err) => {
+      // Permite reintentar en la siguiente petición si falló la inicialización.
+      poolPromise = null;
+      throw err;
+    });
+  }
+  return poolPromise;
+}
+
+/** Cierra el pool y libera los workers (usado en el apagado ordenado). */
+export async function cerrarPoolOcr(): Promise<void> {
+  if (!poolPromise) return;
+  const pool = poolPromise;
+  poolPromise = null;
+  try {
+    const scheduler = await pool;
+    await scheduler.terminate();
+  } catch {
+    /* ignora fallos al cerrar */
+  } finally {
+    workersCreados.length = 0;
+  }
+}
+
+/** Envuelve una promesa con un timeout que rechaza con `OcrTimeoutError`. */
+function conTimeout<T>(promesa: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new OcrTimeoutError(ms)), ms);
+    // No mantener el event loop vivo solo por este temporizador.
+    if (typeof timer.unref === "function") timer.unref();
+  });
+  return Promise.race([promesa, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  }) as Promise<T>;
+}
+
+/**
+ * Ejecuta tesseract.js (spa+eng) sobre un buffer de imagen en memoria usando
+ * el pool persistente, con timeout por escaneo.
  */
 export async function extraerTexto(imagen: Buffer): Promise<ResultadoExtraccion> {
-  const { recognize } = await import("tesseract.js");
+  const scheduler = await obtenerPoolOcr();
 
-  const { data } = await recognize(imagen, IDIOMAS, {
-    // /tmp es el único directorio escribible garantizado en contenedores
-    cachePath: path.join(os.tmpdir(), "tesseract-cache"),
-    logger: () => {
-      /* silencioso: evitar ruido en logs de producción */
-    },
-  } as Parameters<typeof recognize>[2]);
+  const { data } = await conTimeout(
+    scheduler.addJob("recognize", imagen),
+    TIMEOUT_ESCANEO_MS
+  );
 
   const textoCrudo = (data?.text ?? "").replace(/\r/g, "").trim();
   const confianzaRaw = Number(data?.confidence ?? 0);
@@ -235,57 +375,105 @@ export function parsearComprobante(textoCrudo: string): ComprobanteOcrDTO {
   let numero: string | null = null;
   let serie: string | null = null;
 
-  // Patrones: "FACTURA No. 12345", "No. FACTURA: A-123", "FEL No 1234567"
+  // 1) Formato FEL / DTE: `Serie:` y `No:` (a menudo en líneas consecutivas).
+  //    La serie FEL es alfanumérica de 8 caracteres (p. ej. "7A2B66F5").
+  const serieFEL = texto.match(/SERIE\s*[:.]?\s*([A-Z0-9]{1,10})\b/i);
+  if (serieFEL) serie = serieFEL[1].toUpperCase();
+
+  const numeroFEL = texto.match(/\bNO\s*[:.]?\s*(\d{4,20})\b/i);
+  if (numeroFEL) numero = numeroFEL[1];
+
+  // 2) Respaldo: `Factura Cambiaria # 00363` (no hay `No:` del DTE).
+  if (!numero) {
+    const cambiaria = texto.match(
+      /FACTURA\s+CAMBIARIA\s*(?:NO\.?|N[ÚU]MERO|#)?\s*[:.#]?\s*([A-Z]{0,3}-?\d{1,15})/i
+    );
+    if (cambiaria) numero = cambiaria[1].toUpperCase();
+  }
+
+  // 3) Patrones genéricos (facturas comerciales no FEL).
   const patronesNumero = [
     /(?:FACTURA|FEL|RECIBO|DOCUMENTO|DPI)?\s*(?:NO\.?|NUMERO|NUM\.?|#)\s*[:.]?\s*([A-Z]{0,3}[-]?\d{1,15})/i,
     /\b([A-Z]{1,3}-\d{3,15})\b/i,
     /\bSERIE\s*[:.]?\s*([A-Z]{1,3})\b/i,
   ];
 
-  for (const linea of lineas) {
-    for (const patron of patronesNumero) {
-      const m = linea.match(patron);
-      if (m && m[1]) {
-        const valor = m[1].toUpperCase();
-        if (/^[A-Z]{1,3}-\d{1,5}$/.test(valor) && !serie) {
-          serie = valor.split("-")[0];
-          numero = valor.split("-")[1];
-        } else if (!numero) {
-          numero = valor;
+  if (!numero || !serie) {
+    for (const linea of lineas) {
+      for (const patron of patronesNumero) {
+        const m = linea.match(patron);
+        if (m && m[1]) {
+          const valor = m[1].toUpperCase();
+          if (/^[A-Z]{1,3}-\d{1,5}$/.test(valor) && !serie) {
+            serie = valor.split("-")[0];
+            if (!numero) numero = valor.split("-")[1];
+          } else if (!numero) {
+            numero = valor;
+          }
+          break;
         }
-        break;
       }
+      if (numero && serie) break;
     }
-    if (numero && serie) break;
   }
-
-  // Serie explícita
-  const serieExplicita = texto.match(/SERIE\s*[:.]?\s*([A-Z0-9]{1,6})\b/i);
-  if (serieExplicita) serie = serieExplicita[1].toUpperCase();
 
   // --- fecha de emisión (normalizada YYYY-MM-DD) ---
   let fechaemision: string | null = null;
   const fechaConEtiqueta = texto.match(
-    /FECHA(?:\s+DE\s+EMISION)?\s*[:.]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})/i
+    /FECHA(?:\s+DE\s+EMISI[OÓ]N)?\s*[:.]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})/i
   );
   const fechaSuelta = texto.match(/\b(\d{1,2}[/-]\d{1,2}[/-]\d{4})\b/);
   const fechaRaw = fechaConEtiqueta?.[1] ?? fechaSuelta?.[1] ?? null;
   if (fechaRaw) fechaemision = normalizarFecha(fechaRaw);
 
   // --- NIT del emisor ---
-  // Se busca primero junto a una etiqueta NIT, luego el primer NIT con guion.
-  let nit: string | null = null;
-  const nitEtiquetado = texto.match(/NIT\s*[:.]?\s*([0-9]{2,12}\s*-?\s*[0-9Kk]?)/i);
-  if (nitEtiquetado) {
-    nit = nitEtiquetado[1].replace(/\s+/g, "");
-  } else {
-    const candidatos = [...texto.matchAll(NIT_REGEX)];
-    const conFormato = candidatos.find((m) => m[2] !== undefined);
-    if (conFormato) nit = `${conFormato[1]}-${conFormato[2]}`;
-  }
-  if (nit) nit = nit.toUpperCase();
+  const nit = extraerNitEmisor(lineas, texto);
 
   return { tipocomprobante, numero, serie, uuid, fechaemision, nit };
+}
+
+/**
+ * Extrae el NIT **del emisor** evitando el del receptor.
+ *
+ * En la FEL aparecen dos NIT: el del emisor (arriba) y el del
+ * `Nombre Receptor` / `Receptor` (abajo). Reglas:
+ *  1. Solo se consideran líneas **anteriores** a la de `Receptor`.
+ *  2. Se descartan números precedidos por `Tel`/`Teléfono`.
+ *  3. Se prefiere el primer NIT con formato válido `NNNNNNN-N`; si no lo
+ *     hay, se acepta un número de 2–12 dígitos etiquetado como NIT.
+ */
+export function extraerNitEmisor(lineas: string[], texto?: string): string | null {
+  const fuente = lineas.length > 0 ? lineas : (texto ?? "").split("\n");
+
+  // Límite: la primera línea que mencione al receptor.
+  let limite = fuente.length;
+  for (let i = 0; i < fuente.length; i++) {
+    if (/\b(NOMBRE\s+)?RECEPTOR\b/i.test(fuente[i])) {
+      limite = i;
+      break;
+    }
+  }
+  const zonaEmisor = fuente.slice(0, limite);
+  const bloque = zonaEmisor.join("\n");
+
+  // NIT etiquetado, con formato guionado preferente.
+  const etiquetados = [...bloque.matchAll(/NIT\s*[:.]?\s*([0-9]{2,12}\s*-?\s*[0-9Kk]?)/gi)];
+  if (etiquetados.length > 0) {
+    const conGuion = etiquetados.find((m) => /\d\s*-\s*[0-9Kk]/.test(m[1]));
+    const elegido = (conGuion ?? etiquetados[0])[1].replace(/\s+/g, "");
+    return elegido.toUpperCase();
+  }
+
+  // Respaldo: primer número con formato NIT no precedido por Tel.
+  const candidatos = [...bloque.matchAll(NIT_REGEX)];
+  for (const m of candidatos) {
+    const inicio = Math.max(0, (m.index ?? 0) - 24);
+    const contexto = bloque.slice(inicio, m.index ?? 0);
+    if (/\b(TEL|TELEFONO|TEL[ÉE]FONO|FAX)\b/i.test(contexto)) continue;
+    if (m[2] !== undefined) return `${m[1]}-${m[2]}`.toUpperCase();
+  }
+
+  return null;
 }
 
 /** Normaliza dd/mm/yyyy, dd-mm-yy o yyyy-mm-dd a "YYYY-MM-DD". */
@@ -323,10 +511,87 @@ export type LineaParseada = {
   cantidad: number | null;
   costounit: number | null;
   unidad: string | null;
+  /** Total de la fila tal como aparece en la factura (si se pudo leer). */
+  total: number | null;
+  /** `true` si `cantidad × costounit` no cuadra con `total` (±0.05). */
+  inconsistente: boolean;
 };
 
+/** Unidades de medida reconocibles dentro de la descripción. */
 const UNIDADES_PATRON = /\b(L|LT|LTS|LITRO|LITROS|ML|KG|KGS|KILO|KILOS|QQ|QUINTAL|QUINTALES|LB|LBS|LIBRA|LIBRAS|G|GR|GRAMO|GRAMOS|CC|M|MTS|METRO|METROS|U|UN|UND|UNIDAD|UNIDADES|BOLSA|BOLSAS|CAJA|CAJAS|GAL|GALON|GALONES|SACO|SACOS|FCO|FRASCO|SOBRE|SOBRES)\b/i;
 
+/** Tolerancia aritmética al validar `cantidad × costounit ≈ total`. */
+const TOLERANCIA_TOTAL = 0.05;
+
+/**
+ * Segmento de impuestos por línea: `IVA 12 %: 151.07`, `IVA 12% 151.07`, etc.
+ * Se elimina **antes** de extraer `costounit` y `total`, porque de lo
+ * contrario sus dígitos se confunden con las columnas numéricas.
+ */
+const SEGMENTO_IMPUESTO = /\bIVA\s*\d+(?:[.,]\d+)?\s*%?\s*:?\s*[\d.,]+/gi;
+
+/** Encabezado de la tabla de ítems (FEL y facturas comerciales). */
+const ENCABEZADO_TABLA = (l: string): boolean => {
+  const t = normalizar(l);
+  const tieneCantidad = /\bCANTIDAD\b/.test(t) || /\bCANT\.?\b/.test(t);
+  const tieneColumna =
+    /\bDESCRIPCI|\bDESCRIPCION\b|\bP\.?\s*UNIT|\bPRECIO\s+UNIT|\bUNITARIO\b|\bTOTAL\b/.test(t);
+  return tieneCantidad && tieneColumna;
+};
+
+/** Pie de la tabla: a partir de aquí ya no hay ítems. */
+const PIE_TABLA =
+  /^(SUBTOTAL|TOTAL|GRAN TOTAL|TOTAL A PAGAR|SON\s*:|SUJETO A PAGOS|CERTIFICADOR|IVA\b|IMPUESTO|DESCUENTO TOTAL|MONTO EN LETRAS|RECIBIDO|CAMBIO|VUELTO)/i;
+
+/**
+ * Líneas de encabezado/datos del emisor-receptor que nunca son ítems.
+ * Se aplica también en el modo **fallback** (sin encabezado de tabla
+ * detectado), que es donde más falsos positivos aparecían.
+ */
+const LINEAS_ENCABEZADO = new RegExp(
+  "^(" +
+    [
+      "FACTURA",
+      "SERIE",
+      "NO\\s*[:.]",
+      "NUMERO",
+      "FECHA",
+      "PLAZO",
+      "MONTO",
+      "TRANSFERENCIA",
+      "FORMA DE PAGO",
+      "FORMA",
+      "PAGO",
+      "CODIGO RECEPTOR",
+      "CODIGO",
+      "NIT",
+      "TEL",
+      "TELEFONO",
+      "EMAIL",
+      "CORREO",
+      "DIRECCION",
+      "CLIENTE",
+      "NOMBRE RECEPTOR",
+      "NOMBRE",
+      "RECEPTOR",
+      "CERTIFICADOR",
+      "SUJETO A PAGOS",
+      "SON\\s*:",
+      "CANTIDAD",
+      "DESCRIPCI",
+      "PRECIO",
+      "UNITARIO",
+      "IMPORTE",
+      "PAGINA",
+      "RESOLUCION",
+      "AUTORIZACION",
+      "DPI",
+    ].join("|") +
+    ")\\b",
+  "i"
+);
+
+/** Patrones de ítem, en orden de intento. */
 const PATRONES_ITEM: RegExp[] = [
   // CANTIDAD  CODIGO  DESCRIPCION  COSTO
   /^\s*(\d{1,6}(?:[.,]\d{1,3})?)\s+([A-Z0-9][A-Z0-9._-]{1,20})\s+(.{3,}?)\s+([0-9][0-9.,]*)\s*$/,
@@ -336,48 +601,111 @@ const PATRONES_ITEM: RegExp[] = [
   /^\s*(.{6,}?)\s+(\d{1,6}(?:[.,]\d{1,3})?)\s+([0-9][0-9.,]*)\s+([0-9][0-9.,]*)\s*$/,
 ];
 
-const LINEAS_IGNORADAS =
-  /^(SUBTOTAL|TOTAL|IVA|IMPUESTO|DESCUENTO|GRAN TOTAL|TOTAL A PAGAR|EFECTIVO|CAMBIO|VUELTO|NIT|FECHA|SERIE|FACTURA|CLIENTE|DIRECCION|TELEFONO|TEL|EMAIL|CANTIDAD|PRECIO|CODIGO|DESCRIPCION|UNITARIO|IMPORTE|PAGINA|RESOLUCION|AUTORIZACION)/i;
+/**
+ * `CANTIDAD [B|S] DESCRIPCION  P.UNIT  TOTAL` (FEL ya sin el segmento de IVA).
+ * La cantidad admite coma decimal y separador de miles.
+ */
+const PATRON_FEL_FILA =
+  /^\s*(\d{1,6}(?:[.,]\d{1,3})?)\s+(.{3,}?)\s+([0-9][0-9.,]*)\s+([0-9][0-9.,]*)\s*$/;
+
+/**
+ * Limpia una fila FEL: quita el segmento `IVA x %: n` y el token aislado
+ * `B`/`S`. Devuelve el texto con espacios colapsados.
+ */
+function limpiarFilaFEL(linea: string): string {
+  let limpia = linea.replace(SEGMENTO_IMPUESTO, " ");
+  // El token B/S solo aparece inmediatamente después de la cantidad.
+  limpia = limpia.replace(
+    /^(\s*\d{1,6}(?:[.,]\d{1,3})?)\s+[BS]\s+/,
+    "$1 "
+  );
+  return limpia.replace(/\s+/g, " ").trim();
+}
 
 export function parsearItems(textoCrudo: string): LineaParseada[] {
   const lineas = textoCrudo.split("\n");
   const resultado: LineaParseada[] = [];
 
-  // Detecta si la última columna es un total (para derivar costo unitario)
-  const esFilaConTotal = (l: string) => PATRONES_ITEM[2].test(l) && !PATRONES_ITEM[1].test(l);
+  // ---------------------------------------------------------------------
+  // Delimitación estricta de la tabla de ítems.
+  // Se empieza a parsear SOLO después del encabezado de la tabla y se
+  // detiene en el pie. Si no hay encabezado explícito se usa el modo
+  // fallback (todo el texto, filtrando líneas de cabecera conocidas).
+  // ---------------------------------------------------------------------
+  let indiceEncabezado = -1;
+  for (let i = 0; i < lineas.length; i++) {
+    if (ENCABEZADO_TABLA(lineas[i])) {
+      indiceEncabezado = i;
+      break;
+    }
+  }
 
-  for (const linea of lineas) {
+  const hayTablaDelimitada = indiceEncabezado >= 0;
+  const lineasAExaminar = hayTablaDelimitada
+    ? lineas.slice(indiceEncabezado + 1)
+    : lineas;
+
+  // Detecta si la última columna es un total (para derivar costo unitario)
+  const esFilaConTotal = (l: string) =>
+    PATRONES_ITEM[2].test(l) && !PATRONES_ITEM[1].test(l);
+
+  for (const linea of lineasAExaminar) {
     const limpia = linea.replace(/\s+/g, " ").trim();
     if (limpia.length < 6) continue;
-    if (LINEAS_IGNORADAS.test(limpia)) continue;
-    // Una línea de ítem debe contener al menos una cantidad y un importe numérico
+
+    // Fin de la tabla.
+    if (PIE_TABLA.test(limpia)) {
+      if (hayTablaDelimitada) break;
+      continue;
+    }
+
+    if (LINEAS_ENCABEZADO.test(limpia)) continue;
+    // Una línea de ítem debe contener al menos un dígito.
     if (!/\d/.test(limpia)) continue;
 
-    let descripcion = "";
+            let descripcion = "";
     let productocodigo: string | null = null;
     let cantidad: number | null = null;
     let costo: number | null = null;
+    let total: number | null = null;
+
+    // La columna B/S y los segmentos de IVA se eliminan SIEMPRE, antes de
+    // probar cualquier patrón: en el modo fallback la fila FEL puede llegar
+    // sin columnas de impuesto/total y, si no se limpia, el token `B`/`S`
+    // termina dentro de la descripción (o se toma como código).
+    const filaLimpia = limpiarFilaFEL(limpia);
+    const filaTraiaColumnaBS = /^\s*\d{1,6}(?:[.,]\d{1,3})?\s+[BS]\s+/.test(limpia);
+    const mFel = filaLimpia.match(PATRON_FEL_FILA);
 
     // 1) CANTIDAD CODIGO DESCRIPCION COSTO
-    const m1 = limpia.match(PATRONES_ITEM[0]);
-    if (m1) {
+    // Solo se intenta si la fila NO traía columna B/S. En una fila FEL la
+    // primera palabra tras la cantidad es el inicio de la descripción
+    // (p. ej. "ION"), no un código, y este patrón la descartaría.
+    const m1 = filaTraiaColumnaBS ? null : filaLimpia.match(PATRONES_ITEM[0]);
+
+    if (mFel) {
+      cantidad = aNumero(mFel[1]);
+      descripcion = mFel[2].trim();
+      costo = aNumero(mFel[3]);
+      total = aNumero(mFel[4]);
+    } else if (m1) {
       cantidad = aNumero(m1[1]);
       productocodigo = m1[2].toUpperCase();
       descripcion = m1[3].trim();
       costo = aNumero(m1[4]);
     } else {
-      const m3 = limpia.match(PATRONES_ITEM[2]);
-      const m2 = limpia.match(PATRONES_ITEM[1]);
+      const m3 = filaLimpia.match(PATRONES_ITEM[2]);
+      const m2 = filaLimpia.match(PATRONES_ITEM[1]);
 
-      if (m3 && esFilaConTotal(limpia)) {
+      if (m3 && esFilaConTotal(filaLimpia)) {
         // DESCRIPCION CANTIDAD COSTO TOTAL
         descripcion = m3[1].trim();
         cantidad = aNumero(m3[2]);
         const costoUnit = aNumero(m3[3]);
-        const totalLinea = aNumero(m3[4]);
+        total = aNumero(m3[4]);
         costo = costoUnit;
-        if (costo === null && totalLinea !== null && cantidad) {
-          costo = redondear(totalLinea / cantidad, 4);
+        if (costo === null && total !== null && cantidad) {
+          costo = redondear(total / cantidad, 4);
         }
       } else if (m2) {
         // CANTIDAD DESCRIPCION COSTO
@@ -389,8 +717,16 @@ export function parsearItems(textoCrudo: string): LineaParseada[] {
 
     if (!descripcion || descripcion.length < 3) continue;
     if (cantidad === null && costo === null) continue;
-    // Descarta líneas de cabecera de tabla y totales sueltos
+    // Descarta cabeceras de tabla y totales sueltos sin texto real.
     if (descripcion.split(" ").every((p) => /^[^A-Za-zÁÉÍÓÚÑÜ]+$/.test(p) === false && p.length <= 2)) continue;
+    // Descripción que sigue siendo una etiqueta de encabezado.
+    if (LINEAS_ENCABEZADO.test(descripcion)) continue;
+
+    // Validación aritmética: cantidad × costo debe cuadrar con el total.
+    let inconsistente = false;
+    if (cantidad !== null && costo !== null && total !== null && cantidad > 0) {
+      inconsistente = Math.abs(cantidad * costo - total) > TOLERANCIA_TOTAL;
+    }
 
     // Unidad detectada dentro de la descripción
     let unidad: string | null = null;
@@ -409,6 +745,8 @@ export function parsearItems(textoCrudo: string): LineaParseada[] {
       cantidad,
       costounit: costo === null ? null : redondear(costo, 4),
       unidad,
+      total,
+      inconsistente,
     });
 
     if (resultado.length >= 200) break;
@@ -624,12 +962,14 @@ export function mapearItem(
     nivelConfianza = redondear(Math.min(confianzaGlobal, 0.45), 4);
   }
 
-  const tieneDatosMinimos = linea.cantidad !== null && linea.cantidad > 0 && linea.costounit !== null;
+          const tieneDatosMinimos = linea.cantidad !== null && linea.cantidad > 0 && linea.costounit !== null;
   const requiereRevision =
     !matchExacto ||
     nivelConfianza < UMBRAL_CONFIANZA_LINEA ||
     !tieneDatosMinimos ||
-    !productoFinal;
+    !productoFinal ||
+    // La aritmética de la fila no cuadra: el operador debe validar el costo.
+    linea.inconsistente;
 
   return {
     productoid: productoFinal?.id ?? null,
@@ -715,6 +1055,15 @@ export async function interpretarEscaneo(
   if (items.length === 0) {
     advertencias.push("No se detectaron líneas de producto en el documento.");
   }
+
+  // Validación aritmética: reporta las filas donde cantidad × costo ≠ total.
+  lineas.forEach((linea, idx) => {
+    if (!linea.inconsistente) return;
+    advertencias.push(
+      `Línea ${idx + 1} ("${linea.descripcion}"): cantidad × costo no coincide con el total ` +
+        `(${linea.cantidad} × ${linea.costounit} ≠ ${linea.total}). Verifique el costo.`
+    );
+  });
 
   const sinMapear = items.filter((i) => i.productoid === null).length;
   if (sinMapear > 0) {

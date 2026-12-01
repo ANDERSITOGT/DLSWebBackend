@@ -735,27 +735,37 @@ export const movimientosService = {
       }
     }
 
-    // ---------- 3. Prevención de factura duplicada ----------
-    if (proveedorId && factura) {
-      const duplicado = await prisma.comprobante_fiscal.findFirst({
-        where: serie
-          ? { numero: factura, serie, documento: { proveedorid: proveedorId } }
-          : { numero: factura, documento: { proveedorid: proveedorId } },
-        select: { id: true, documentoid: true },
-      });
-
-      if (duplicado) {
-        throw new MovimientoError(
-          "Esta factura ya fue registrada para este proveedor",
-          409,
-          "FACTURA_DUPLICADA"
-        );
-      }
-    }
+        // ---------- 3. Prevención de factura duplicada (diferida) ----------
+    // La verificación vive DENTRO de la transacción (paso 4). Antes se hacía
+    // aquí, fuera de la tx: dos ingresos concurrentes con la misma factura
+    // podían pasar ambos el `findFirst` e insertar los dos (TOCTOU),
+    // duplicando stock y CPP. Ya no se consulta aquí.
 
     // ---------- 4. Escritura transaccional ----------
     const documento = await prisma.$transaction(
       async (tx) => {
+        // ---------------------------------------------------------------
+        // Anti-duplicado INTRA-transacción.
+        // Se ejecuta dentro de la tx para que el `findFirst` y el `create`
+        // de `comprobante_fiscal` sean consistentes frente a otras peticiones.
+        // ---------------------------------------------------------------
+        if (proveedorId && factura) {
+          const duplicado = await tx.comprobante_fiscal.findFirst({
+            where: serie
+              ? { numero: factura, serie, documento: { proveedorid: proveedorId } }
+              : { numero: factura, documento: { proveedorid: proveedorId } },
+            select: { id: true, documentoid: true },
+          });
+
+          if (duplicado) {
+            throw new MovimientoError(
+              "Esta factura ya fue registrada para este proveedor",
+              409,
+              "FACTURA_DUPLICADA"
+            );
+          }
+        }
+
         const anioActual = anioActualGT();
         let nuevoCorrelativo = 1;
 
