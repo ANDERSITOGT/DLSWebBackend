@@ -2,19 +2,17 @@
 BEGIN;
 CREATE TYPE "estado_documento_new" AS ENUM ('BORRADOR', 'APROBADO', 'ANULADO');
 ALTER TABLE "documento" ALTER COLUMN "estado" DROP DEFAULT;
-ALTER TABLE "documento" ALTER COLUMN "estado" TYPE "estado_documento_new" USING ("estado"::text::"estado_documento_new");
+ALTER TABLE "documento" ALTER COLUMN "estado" TYPE "estado_documento_new" USING (
+    CASE
+        WHEN "estado"::text = 'ANULADOp' THEN 'ANULADO'
+        ELSE "estado"::text
+    END
+)::"estado_documento_new";
 ALTER TYPE "estado_documento" RENAME TO "estado_documento_old";
 ALTER TYPE "estado_documento_new" RENAME TO "estado_documento";
 DROP TYPE "estado_documento_old";
 ALTER TABLE "documento" ALTER COLUMN "estado" SET DEFAULT 'BORRADOR';
 COMMIT;
-
--- AlterTable
-ALTER TABLE "producto" DROP COLUMN "comentarioDosis",
-DROP COLUMN "dosis_200lt";
-
--- DropTable
-DROP TABLE "dump_railway_202608250850";
 
 -- CreateTable
 CREATE TABLE "boleta_cosecha" (

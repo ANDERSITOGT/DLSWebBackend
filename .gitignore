@@ -1,73 +1,69 @@
-# =========================
-# Node / npm / pnpm / yarn
-# =========================
-node_modules
+# Dependencias
+node_modules/
+.npm/
+.pnpm-store/
+.yarn/
+
+# Build y compilación
+dist/
+build/
+out/
+coverage/
+*.tsbuildinfo
+.cache/
+.eslintcache
+
+# Variables de entorno y secretos
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+*.crt
+*.p12
+
+# Bases de datos locales y dumps
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.dump
+*.backup
+prisma/dev.db
+prisma/dev.db-journal
+
+# Uploads, temporales y backups
+uploads/
+tmp/
+temp/
+*.tmp
+*.temp
+*.bak
+*.orig
+*.swp
+*.swo
+
+# Logs y archivos de depuración
+logs/
+*.log
+*.log.*
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
+lerna-debug.log*
 
-# =========================
-# Build / compilados
-# =========================
-dist
-build
-
-# =========================
-# TypeScript
-# =========================
-*.tsbuildinfo
-
-# =========================
-# Env / credenciales
-# =========================
-.env
-.env.*
-!.env.example
-
-# =========================
-# Prisma
-# =========================
-# Base de datos local de desarrollo
-prisma/dev.db
-
-# Deja prisma/migrations/ para versionar las migraciones
-# prisma/migrations/
-
-# =========================
-# Logs
-# =========================
-logs
-*.log
-*.log.*
-
-# =========================
-# Archivos del SO
-# =========================
 .DS_Store
 Thumbs.db
-
-# =========================
-# IDEs / editores
-# =========================
-.vscode/
+ehthumbs.db
+Desktop.ini
 .idea/
-*.swp
+.vscode/
 
-# =========================
-# React/Next (por si algún día mezclas cosas)
-# =========================
-.next/
-out/
-
-# =========================
-# Testing / coverage
-# =========================
-coverage/
-
-# =========================
-# Otros
-# =========================
+# Configuración local
 *.local
 *.sublime-project
 *.sublime-workspace
+
+# Prisma: las migraciones y schema sí deben versionarse.

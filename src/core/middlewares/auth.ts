@@ -9,6 +9,7 @@ if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) {
 
 export interface AuthRequest extends Request {
   user?: any;
+  file?: Express.Multer.File;
 }
 
 export const authenticateToken = (req: Request, res: Response, next: NextFunction) => {
