@@ -769,17 +769,23 @@ export const movimientosService = {
             uuid: uuidFiscal,
           });
 
-          const duplicado = await tx.comprobante_fiscal.findFirst({
-            where: {
-              proveedorid: proveedorId,
-              numero: comprobanteNorm.numero ?? factura,
-              ...(comprobanteNorm.serie ? { serie: comprobanteNorm.serie } : { serie: null }),
-            },
-            select: { id: true, documentoid: true },
-          });
+          // Un número vacío o de relleno ("0", "000", etc.) no es una factura
+          // real: no participa en la validación de duplicados (el índice único
+          // parcial de BD también lo excluye). Solo se valida si hay un número
+          // verdadero.
+          if (comprobanteNorm.numero) {
+            const duplicado = await tx.comprobante_fiscal.findFirst({
+              where: {
+                proveedorid: proveedorId,
+                numero: comprobanteNorm.numero,
+                ...(comprobanteNorm.serie ? { serie: comprobanteNorm.serie } : { serie: null }),
+              },
+              select: { id: true, documentoid: true },
+            });
 
-          if (duplicado) {
-            throw new MovimientoError(MENSAJE_FACTURA_DUPLICADA, 409, "FACTURA_DUPLICADA");
+            if (duplicado) {
+              throw new MovimientoError(MENSAJE_FACTURA_DUPLICADA, 409, "FACTURA_DUPLICADA");
+            }
           }
         }
 

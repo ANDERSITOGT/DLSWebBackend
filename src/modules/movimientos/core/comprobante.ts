@@ -9,7 +9,7 @@
  * colisionan siempre.
  */
 export type ComprobanteNormalizado = {
-  /** Número sin ceros a la izquierda; `null` si viene vacío. */
+  /** Número sin ceros a la izquierda; `null` si viene vacío o es solo ceros. */
   numero: string | null;
   /** Serie en mayúsculas; `null` si viene vacía. */
   serie: string | null;
@@ -30,10 +30,13 @@ function textoOpcional(value: unknown): string | null {
  *  - `trim()` + mayúsculas (una serie/número `"a-12"` y `"A-12"` son iguales).
  *  - Si es **puramente numérico** (`"00363"`) se eliminan los ceros
  *    innecesarios a la izquierda → `"363"`, para que `"00363"` y `"363"` se
- *    detecten como la misma factura. Un número de puros ceros (`"000"`) queda
- *    como `"0"` en lugar de desaparecer.
+ *    detecten como la misma factura.
  *  - Los números alfanuméricos (`"A-00363"`) se dejan tal cual: no hay una
  *    forma segura de saber si el cero inicial es significativo.
+ *  - **Valores de relleno** (`""` o solo ceros, p. ej. `"0"`, `"000"`) se
+ *    tratan como "sin número de factura": devuelven `null`, de modo que no
+ *    participan en la validación de duplicados ni bloquearían el índice único
+ *    parcial de producción.
  */
 export function normalizarNumeroComprobante(value: unknown): string | null {
   const texto = textoOpcional(value);
@@ -41,8 +44,10 @@ export function normalizarNumeroComprobante(value: unknown): string | null {
 
   const mayusculas = texto.toUpperCase();
   if (/^\d+$/.test(mayusculas)) {
-    // `replace(/^0+(?=\d)/, "")` conserva un último dígito: "000" -> "0".
-    return mayusculas.replace(/^0+(?=\d)/, "");
+    const sinCeros = mayusculas.replace(/^0+(?=\d)/, "");
+    // Solo ceros ("0", "000"…) = relleno, no es un número de factura real.
+    if (/^0+$/.test(sinCeros)) return null;
+    return sinCeros;
   }
   return mayusculas;
 }
@@ -66,6 +71,8 @@ export function normalizarTextoComprobante(value: unknown): string | null {
  * ```ts
  * normalizarComprobante({ numero: " 00363 ", serie: " fc ", uuid: null });
  * // -> { numero: "363", serie: "FC", uuid: null }
+ * normalizarComprobante({ numero: "0", serie: null, uuid: null });
+ * // -> { numero: null, serie: null, uuid: null }  (relleno, no es factura)
  * ```
  */
 export function normalizarComprobante(entrada: {
