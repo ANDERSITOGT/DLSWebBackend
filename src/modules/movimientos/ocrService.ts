@@ -51,10 +51,48 @@ export type EscaneoOcrDTO = {
 };
 
 // =============================================================================
+// Contrato de extracción con IA (OpenAI Vision)
+// =============================================================================
+/**
+ * Resultado **crudo** de la IA. Deliberadamente desacoplado del DTO de salida
+ * (§4.1): aquí sólo vienen datos leídos de la imagen, sin ids de BD ni
+ * puntajes de matching. El DTO `EscaneoOcrDTO` se construye después pasando
+ * estos datos por `resolverProveedor` y `mapearItem`, igual que con Tesseract.
+ */
+export type ComprobanteIA = {
+  tipocomprobante: "FACTURA" | "RECIBO" | null;
+  serie: string | null;
+  numero: string | null;
+  uuid: string | null;
+  fechaemision: string | null;
+  nitEmisor: string | null;
+  nombreEmisor: string | null;
+};
+
+export type ItemIA = {
+  codigo: string | null;
+  descripcion: string;
+  cantidad: number;
+  costounit: number;
+  unidad: string | null;
+  totalLinea: number | null;
+};
+
+export type ExtraccionIA = {
+  comprobante: ComprobanteIA;
+  items: ItemIA[];
+  confianza: number;
+  advertencias: string[];
+};
+
+// =============================================================================
 // Configuración
 // =============================================================================
 export const MOTOR_OCR = "tesseract.js";
+/** Nombre del motor IA expuesto en `escaneo.motor`. */
+export const MOTOR_IA = "openai-vision";
 const IDIOMAS = "spa+eng";
+
 /** Confianza global mínima (0..1) para no exigir revisión manual. */
 const UMBRAL_CONFIANZA_GLOBAL = 0.6;
 /** Confianza mínima por línea. */
@@ -214,6 +252,14 @@ export class OcrTimeoutError extends Error {
   }
 }
 
+/** Error controlado cuando Tesseract no puede procesar la imagen. */
+export class OcrError extends Error {
+  constructor(message: string, public readonly causa?: unknown) {
+    super(message);
+    this.name = "OcrError";
+  }
+}
+
 /**
  * Importa tesseract.js de forma compatible con `module: Node16`.
  *
@@ -332,10 +378,15 @@ function conTimeout<T>(promesa: Promise<T>, ms: number): Promise<T> {
 export async function extraerTexto(imagen: Buffer): Promise<ResultadoExtraccion> {
   const scheduler = await obtenerPoolOcr();
 
-  const { data } = await conTimeout(
-    scheduler.addJob("recognize", imagen),
-    TIMEOUT_ESCANEO_MS
-  );
+  // `addJob` puede rechazarse (imagen corrupta o formato no reconocido).
+  // IMPORTANTE: el manejador se adjunta ANTES del `Promise.race` de timeout.
+  // Si se pasa la promesa sin `.catch` y gana el timer, Node 22 emite un
+  // `unhandledRejection` que tumba el proceso entero.
+  const job = Promise.resolve(scheduler.addJob("recognize", imagen)).catch((err) => {
+    throw new OcrError("No se pudo procesar la imagen con Tesseract.", err);
+  });
+
+  const { data } = await conTimeout(job, TIMEOUT_ESCANEO_MS);
 
   const textoCrudo = (data?.text ?? "").replace(/\r/g, "").trim();
   const confianzaRaw = Number(data?.confidence ?? 0);
@@ -346,6 +397,412 @@ export async function extraerTexto(imagen: Buffer): Promise<ResultadoExtraccion>
     confianza: redondear(Math.max(0, Math.min(1, confianzaRaw / 100)), 4),
   };
 }
+
+// =============================================================================
+// Extracción con IA: OpenAI Vision (motor principal)
+// =============================================================================
+
+/** Modelo configurable; `gpt-4o-mini` por defecto por coste/calidad. */
+const MODELO_OPENAI = (): string => process.env.OPENAI_MODEL || "gpt-4o-mini";
+const OPENAI_URL = "https://api.openai.com/v1/chat/completions";
+/** Timeout duro de la llamada a OpenAI (Vision + gpt-4o-mini suele tardar 3–8 s). */
+const TIMEOUT_OPENAI_MS = 45_000;
+/** Ancho máximo al que se reescala la imagen (ahorra tokens), si hay `sharp`. */
+const ANCHO_MAXIMO_IA = 1280;
+const MAX_ITEMS_IA = 200;
+
+/**
+ * Forma mínima de `sharp` que se usa (subconjunto tipado a mano). Se declara
+ * aquí para no depender de los tipos del paquete, que es opcional.
+ */
+type SharpLike = (buffer: Buffer) => {
+  resize: (opts: { width: number; withoutEnlargement: boolean }) => {
+    jpeg: (opts: { quality: number }) => { toBuffer: () => Promise<Buffer> };
+  };
+};
+
+/** ¿Hay motor IA configurado? */
+export function iaDisponible(): boolean {
+  return Boolean(process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY.trim());
+}
+
+/** Error controlado cuando OpenAI no está configurado. */
+export class OpenAINoConfiguradaError extends Error {
+  constructor() {
+    super("OPENAI_API_KEY no está configurada.");
+    this.name = "OpenAINoConfiguradaError";
+  }
+}
+
+/** Error controlado cuando la llamada a OpenAI falla (red, HTTP, JSON...). */
+export class OpenAIError extends Error {
+  constructor(message: string, public readonly causa?: unknown) {
+    super(message);
+    this.name = "OpenAIError";
+  }
+}
+
+/**
+ * Carga `sharp` de forma opcional.
+ *
+ * `sharp` NO es dependencia de este proyecto (trae binarios nativos y
+ * complica el despliegue). Se intenta usar solo si está instalada en el
+ * entorno (reducir la imagen a 1280 px ahorra tokens de visión). Si no
+ * existe, se devuelve `null` y se envía la imagen original: el endpoint
+ * nunca debe romperse por una dependencia opcional ausente.
+ *
+ * El especificador se construye en runtime para que TypeScript no intente
+ * resolver los tipos de `sharp` en tiempo de compilación.
+ */
+async function cargarSharp(): Promise<SharpLike | null> {
+  const especificador = "sharp";
+  try {
+    const mod = (await import(especificador)) as { default?: unknown };
+    const fn = mod.default ?? mod;
+    return typeof fn === "function" ? (fn as SharpLike) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** ¿La imagen ya es lo bastante grande como para necesitar `detail: "high"`? */
+async function medirDimensiones(
+  buffer: Buffer
+): Promise<{ ancho: number; alto: number } | null> {
+  // JPEG: leer SOF0/SOF2. PNG: leer cabecera IHDR. Suficiente para decidir `detail`.
+  try {
+    if (buffer.length > 24 && buffer.toString("ascii", 1, 4) === "PNG") {
+      return { ancho: buffer.readUInt32BE(16), alto: buffer.readUInt32BE(20) };
+    }
+    if (buffer.length > 4 && buffer[0] === 0xff && buffer[1] === 0xd8) {
+      let offset = 2;
+      while (offset + 9 < buffer.length) {
+        if (buffer[offset] !== 0xff) {
+          offset++;
+          continue;
+        }
+        const marcador = buffer[offset + 1];
+        // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
+        const esSOF =
+          (marcador >= 0xc0 && marcador <= 0xc3) ||
+          (marcador >= 0xc5 && marcador <= 0xc7) ||
+          (marcador >= 0xc9 && marcador <= 0xcb) ||
+          (marcador >= 0xcd && marcador <= 0xcf);
+        if (esSOF) {
+          return { alto: buffer.readUInt16BE(offset + 5), ancho: buffer.readUInt16BE(offset + 7) };
+        }
+        const largo = buffer.readUInt16BE(offset + 2);
+        offset += 2 + largo;
+      }
+    }
+  } catch {
+    /* imagen con formato inesperado: se ignora */
+  }
+  return null;
+}
+
+/**
+ * Prepara la imagen para el API: la reescala a `ANCHO_MAXIMO_IA` si es más
+ * ancha (solo si `sharp` está disponible) y decide el `detail` de visión.
+ */
+async function prepararImagenIA(
+  imagen: Buffer,
+  mime: string
+): Promise<{ base64: string; mime: string; detail: "high" | "auto" }> {
+  let buffer = imagen;
+  let tipo = mime || "image/jpeg";
+
+  const sharp = await cargarSharp();
+  if (sharp) {
+    try {
+      const redimensionada = await sharp(imagen)
+        .resize({ width: ANCHO_MAXIMO_IA, withoutEnlargement: true })
+        .jpeg({ quality: 82 })
+        .toBuffer();
+      buffer = redimensionada;
+      tipo = "image/jpeg";
+    } catch {
+      // Si `sharp` falla con esta imagen, se envía la original.
+      buffer = imagen;
+      tipo = mime || "image/jpeg";
+    }
+  }
+
+  // `detail: "high"` solo aporta en imágenes de alta resolución.
+  const dimensiones = await medirDimensiones(buffer);
+  const detail: "high" | "auto" =
+    dimensiones && Math.max(dimensiones.ancho, dimensiones.alto) >= 1024 ? "high" : "auto";
+
+  return { base64: buffer.toString("base64"), mime: tipo, detail };
+}
+
+/** Prompt del sistema con las reglas de facturación FEL de Guatemala. */
+const PROMPT_SISTEMA = `Eres un experto en lectura de facturas de Guatemala (incluyendo FEL - Factura Electrónica en Línea, físicas y digitales). Extrae los datos de la imagen siguiendo EXACTAMENTE estas reglas.
+
+COMPROBANTE:
+1. "tipocomprobante": "FACTURA" o "RECIBO" (según lo que diga el documento).
+2. "serie": valor de "Serie" o "Serie de DTE". Es alfanumérico (ej. "7A2B66F5"). Si no aparece, null.
+3. "numero": valor de "No." o "Número de DTE". Si hay un "Número de DTE", ÚSALO e IGNORA "Control Interno" o "Factura Cambiaria #". Solo dígitos. Si no aparece, null.
+4. "uuid": UUID de la FEL (formato 8-4-4-4-12). Si no aparece, null.
+5. "fechaemision": fecha de emisión en formato ISO "YYYY-MM-DD". Si la fecha está en texto en español (ej. "23 de NOVIEMBRE 2026"), o como "dd/mm/yyyy" (ej. "27/06/2026"), conviértela. NUNCA uses otras fechas (plazo, vencimiento) que no sean la de EMISIÓN.
+6. "nitEmisor": NIT del EMISOR/PROVEEDOR. IMPORTANTE: la factura tiene DOS NIT: el del emisor (normalmente arriba, junto al nombre/logo de la empresa) y el del receptor/cliente (normalmente abajo, junto a "Nombre Receptor", "Dirección" o "Código de Cliente"). Devuelve SOLO el del EMISOR. Si no puedes distinguirlos, null.
+7. "nombreEmisor": razón social de la empresa que emite la factura. Si no aparece, null.
+
+ITEMS (cada fila de producto de la tabla de detalle):
+- "codigo": código del producto si existe (código, "Bien/Servicio", SKU). Si no, null.
+- "descripcion": descripción LIMPIA del producto (sin columnas B/S, sin IVA, sin totales).
+- "cantidad": la cantidad numérica de la fila (number, sin unidades).
+- "costounit": PRECIO UNITARIO de la fila (number). NO lo confundas con el IVA ni con el TOTAL de la fila.
+- "unidad": abreviatura de la unidad (ej. "KG", "L", "QQ") si está en la descripción. Si no, null.
+- "totalLinea": el TOTAL de la fila (cantidad x costounit) tal como aparece en la factura (number). Si no puedes leerlo, null.
+- Omite líneas de encabezado de la tabla (CANTIDAD, DESCRIPCIÓN, P.UNIT, TOTAL) y el pie (SUBTOTAL, IVA, TOTAL, SON, CERTIFICADOR, SUJETO A PAGOS).
+
+CONFIANZA Y ADVERTENCIAS:
+- "confianza": número de 0 a 1 (0.95+ si la imagen es nítida y legible, 0.5 si hay dudas).
+- "advertencias": lista de strings con problemas detectados (ej. "El total de la línea 2 no coincide con cantidad x precio", "NIT del emisor no legible", "Fecha ilegible"). Si todo está bien, lista vacía.
+
+Sé estrictamente literal con los números: copia los dígitos tal como se ven, no los inventes ni los redondees.`;
+
+/** JSON Schema estricto devuelto por `response_format`. */
+const ESQUEMA_IA = {
+  name: "factura_gt",
+  strict: true,
+  schema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["comprobante", "items", "confianza", "advertencias"],
+    properties: {
+      comprobante: {
+        type: "object",
+        additionalProperties: false,
+        required: [
+          "tipocomprobante",
+          "serie",
+          "numero",
+          "uuid",
+          "fechaemision",
+          "nitEmisor",
+          "nombreEmisor",
+        ],
+        properties: {
+          tipocomprobante: { type: ["string", "null"], enum: ["FACTURA", "RECIBO", null] },
+          serie: { type: ["string", "null"] },
+          numero: { type: ["string", "null"] },
+          uuid: { type: ["string", "null"] },
+          fechaemision: { type: ["string", "null"] },
+          nitEmisor: { type: ["string", "null"] },
+          nombreEmisor: { type: ["string", "null"] },
+        },
+      },
+      items: {
+        type: "array",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["codigo", "descripcion", "cantidad", "costounit", "unidad", "totalLinea"],
+          properties: {
+            codigo: { type: ["string", "null"] },
+            descripcion: { type: "string" },
+            cantidad: { type: "number" },
+            costounit: { type: "number" },
+            unidad: { type: ["string", "null"] },
+            totalLinea: { type: ["number", "null"] },
+          },
+        },
+      },
+      confianza: { type: "number" },
+      advertencias: { type: "array", items: { type: "string" } },
+    },
+  },
+} as const;
+
+/** Valida y normaliza la respuesta cruda de OpenAI al contrato `ExtraccionIA`. */
+function normalizarExtraccionIA(cruda: unknown): ExtraccionIA {
+  if (!cruda || typeof cruda !== "object") {
+    throw new OpenAIError("OpenAI devolvió una respuesta vacía o con formato inesperado.");
+  }
+  const obj = cruda as Record<string, any>;
+  const comp = (obj.comprobante ?? {}) as Record<string, unknown>;
+
+  const texto = (v: unknown): string | null =>
+    typeof v === "string" && v.trim().length > 0 ? v.trim() : null;
+
+  const numeroSeguro = (v: unknown): number | null => {
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    if (typeof v === "string") return aNumero(v);
+    return null;
+  };
+
+  const tipoRaw = texto(comp.tipocomprobante)?.toUpperCase() ?? null;
+  const tipocomprobante: ComprobanteIA["tipocomprobante"] =
+    tipoRaw === "FACTURA" || tipoRaw === "RECIBO" ? tipoRaw : null;
+
+  const fechaRaw = texto(comp.fechaemision);
+  const fechaemision = fechaRaw ? normalizarFechaAmplia(fechaRaw) : null;
+
+  const comprobante: ComprobanteIA = {
+    tipocomprobante,
+    serie: texto(comp.serie),
+    numero: texto(comp.numero),
+    uuid: texto(comp.uuid)?.toUpperCase() ?? null,
+    fechaemision,
+    nitEmisor: texto(comp.nitEmisor),
+    nombreEmisor: texto(comp.nombreEmisor),
+  };
+
+  const itemsRaw = Array.isArray(obj.items) ? obj.items : [];
+  const items: ItemIA[] = [];
+  for (const raw of itemsRaw.slice(0, MAX_ITEMS_IA)) {
+    if (!raw || typeof raw !== "object") continue;
+    const it = raw as Record<string, unknown>;
+    const descripcion = texto(it.descripcion);
+    if (!descripcion || descripcion.length < 2) continue;
+    const cantidad = numeroSeguro(it.cantidad);
+    const costounit = numeroSeguro(it.costounit);
+    if (cantidad === null || costounit === null) continue;
+
+    items.push({
+      codigo: texto(it.codigo),
+      descripcion,
+      cantidad: redondear(cantidad, 4),
+      costounit: redondear(costounit, 4),
+      unidad: texto(it.unidad)?.toUpperCase() ?? null,
+      totalLinea: numeroSeguro(it.totalLinea),
+    });
+  }
+
+  const confianzaNum = numeroSeguro(obj.confianza);
+  const confianza = redondear(Math.max(0, Math.min(1, confianzaNum ?? 0.85)), 4);
+
+  const advertencias = Array.isArray(obj.advertencias)
+    ? obj.advertencias.filter((a: unknown): a is string => typeof a === "string" && a.trim().length > 0)
+    : [];
+
+  return { comprobante, items, confianza, advertencias };
+}
+
+/**
+ * Normaliza fechas de forma amplia (IA → ISO). Acepta `dd/mm/yyyy`,
+ * `yyyy-mm-dd` (delegando en `normalizarFecha`) y textos en español como
+ * `"23 de NOVIEMBRE 2026"` o `"23 NOV 2026"`.
+ */
+export function normalizarFechaAmplia(raw: string): string | null {
+  const directa = normalizarFecha(raw);
+  if (directa) return directa;
+
+  const meses: Record<string, number> = {
+    ENERO: 1, FEBRERO: 2, MARZO: 3, ABRIL: 4, MAYO: 5, JUNIO: 6,
+    JULIO: 7, AGOSTO: 8, SEPTIEMBRE: 9, SETIEMBRE: 9, OCTUBRE: 10,
+    NOVIEMBRE: 11, DICIEMBRE: 12,
+    ENE: 1, FEB: 2, MAR: 3, ABR: 4, MAY: 5, JUN: 6,
+    JUL: 7, AGO: 8, SEP: 9, SET: 9, OCT: 10, NOV: 11, DIC: 12,
+  };
+
+  const t = normalizar(raw).replace(/[.,]/g, " ");
+  // "23 DE NOVIEMBRE DE 2026" | "23 NOVIEMBRE 2026" | "23 NOV 2026"
+  const m = t.match(/(\d{1,2})\s*(?:DE\s+)?([A-Z]+)\s*(?:DE\s+)?(\d{2,4})/);
+  if (m) {
+    const dia = Number(m[1]);
+    const mes = meses[m[2]];
+    let anio = Number(m[3]);
+    if (anio < 100) anio += anio <= 50 ? 2000 : 1900;
+    if (mes && dia >= 1 && dia <= 31) {
+      return `${anio}-${String(mes).padStart(2, "0")}-${String(dia).padStart(2, "0")}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Extrae el comprobante y los ítems con OpenAI Vision (`gpt-4o-mini`).
+ *
+ * - Rescala la imagen a 1280 px de ancho cuando `sharp` está disponible para
+ *   gastar menos tokens; si no, envía el original con el `detail` adecuado.
+ * - Fuerza `response_format: json_schema` con `strict: true`: la respuesta ya
+ *   viene como objeto tipado, sin parseo frágil de texto.
+ * - Lanza `OpenAINoConfiguradaError` / `OpenAIError`; el llamador decide si
+ *   cae al respaldo de Tesseract.
+ */
+export async function extraerConOpenAI(
+  imagen: Buffer,
+  mime = "image/jpeg"
+): Promise<ExtraccionIA> {
+  const apiKey = process.env.OPENAI_API_KEY?.trim();
+  if (!apiKey) throw new OpenAINoConfiguradaError();
+
+  const { base64, mime: mimeEnviado, detail } = await prepararImagenIA(imagen, mime);
+
+  const body = {
+    model: MODELO_OPENAI(),
+    temperature: 0,
+    max_tokens: 2048,
+    messages: [
+      { role: "system" as const, content: PROMPT_SISTEMA },
+      {
+        role: "user" as const,
+        content: [
+          {
+            type: "text" as const,
+            text: "Extrae los datos de esta factura según el esquema.",
+          },
+          {
+            type: "image_url" as const,
+            image_url: { url: `data:${mimeEnviado};base64,${base64}`, detail },
+          },
+        ],
+      },
+    ],
+    response_format: { type: "json_schema", json_schema: ESQUEMA_IA },
+  };
+
+  let respuesta: Response;
+  try {
+    respuesta = await conTimeout(
+      fetch(OPENAI_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(body),
+      }),
+      TIMEOUT_OPENAI_MS
+    );
+  } catch (err) {
+    throw new OpenAIError(
+      err instanceof OcrTimeoutError
+        ? "OpenAI no respondió dentro del tiempo máximo."
+        : "No se pudo conectar con OpenAI.",
+      err
+    );
+  }
+
+  if (!respuesta.ok) {
+    const detalle = await respuesta.text().catch(() => "");
+    throw new OpenAIError(
+      `OpenAI respondió ${respuesta.status}: ${detalle.slice(0, 300)}`
+    );
+  }
+
+  const json = (await respuesta.json().catch(() => null)) as
+    | { choices?: { message?: { content?: string | null } }[] }
+    | null;
+
+  const contenido = json?.choices?.[0]?.message?.content;
+  if (!contenido) {
+    throw new OpenAIError("OpenAI no devolvió contenido para la extracción.");
+  }
+
+  let parseado: unknown;
+  try {
+    parseado = JSON.parse(contenido);
+  } catch {
+    throw new OpenAIError("La respuesta de OpenAI no es JSON válido.");
+  }
+
+  return normalizarExtraccionIA(parseado);
+}
+
 
 // =============================================================================
 // Parser de comprobante
@@ -1077,7 +1534,7 @@ export async function interpretarEscaneo(
     items.length === 0 ||
     items.some((i) => i.requiereRevision);
 
-  return {
+    return {
     tipo: "ok",
     escaneo: {
       confianza: entrada.confianza,
@@ -1090,4 +1547,191 @@ export async function interpretarEscaneo(
       requiereRevisionManual,
     },
   };
+}
+
+// =============================================================================
+// Orquestador con IA: OpenAI como motor principal, Tesseract como respaldo
+// =============================================================================
+
+/**
+ * Convierte la salida cruda de la IA (`ExtraccionIA`) en el DTO `EscaneoOcrDTO`
+ * del contrato §4.1, reutilizando EXACTAMENTE las mismas piezas que el
+ * pipeline de Tesseract:
+ *
+ *   1. `resolverProveedor` (PostgreSQL: por id, por NIT y por nombre difuso).
+ *   2. `mapearItem` (código exacto, código embebido y similitud de nombre).
+ *
+ * Así el frontend recibe el mismo formato sin importar qué motor extrajo.
+ */
+export async function interpretarExtraccionIA(
+  prisma: PrismaClient,
+  extraccion: ExtraccionIA,
+  proveedorId?: string | null
+): Promise<EscaneoOcrDTO> {
+  const advertencias = [...extraccion.advertencias];
+  const confianza = extraccion.confianza;
+
+  // --- Comprobante: adaptar `ComprobanteIA` al DTO (nitEmisor -> nit) ---
+  const comprobante: ComprobanteOcrDTO = {
+    tipocomprobante: extraccion.comprobante.tipocomprobante,
+    numero: extraccion.comprobante.numero,
+    serie: extraccion.comprobante.serie,
+    uuid: extraccion.comprobante.uuid,
+    fechaemision: extraccion.comprobante.fechaemision,
+    nit: extraccion.comprobante.nitEmisor,
+  };
+
+  if (!comprobante.numero) advertencias.push("No se pudo leer el número de comprobante.");
+  if (!comprobante.fechaemision) advertencias.push("No se pudo leer la fecha de emisión.");
+  if (!comprobante.nit) advertencias.push("No se pudo leer el NIT del emisor.");
+  if (!comprobante.uuid) advertencias.push("No se detectó UUID de factura electrónica (FEL).");
+
+  // --- Proveedor: mismo resolvedor que Tesseract. El "texto" para el match
+  //     difuso por nombre es el nombre del emisor leído por la IA. ---
+  const { proveedor, advertencias: advProveedor } = await resolverProveedor(prisma, {
+    proveedorId: proveedorId ?? null,
+    nitDetectado: comprobante.nit,
+    textoCrudo: extraccion.comprobante.nombreEmisor ?? "",
+  });
+  advertencias.push(...advProveedor);
+
+  // --- Catálogo de productos ---
+  const productosDb = (await prisma.producto.findMany({
+    where: { activo: true },
+    select: {
+      id: true,
+      codigo: true,
+      nombre: true,
+      ingredienteactivo: true,
+      precioref: true,
+      unidad: { select: { abreviatura: true } },
+    },
+    orderBy: { nombre: "asc" },
+  })) as ProductoDb[];
+
+  if (productosDb.length === 0) {
+    advertencias.push("No hay productos activos en el catálogo para comparar.");
+  }
+
+  const indice = construirIndiceProductos(productosDb);
+
+  // --- Ítems: adaptar cada `ItemIA` a `LineaParseada` y mapear contra BD ---
+  const items: ItemOcrDTO[] = extraccion.items.map((it) => {
+    const inconsistente =
+      it.totalLinea !== null &&
+      it.cantidad > 0 &&
+      Math.abs(it.cantidad * it.costounit - it.totalLinea) > TOLERANCIA_TOTAL;
+
+    const linea: LineaParseada = {
+      descripcion: it.descripcion,
+      productocodigo: it.codigo,
+      cantidad: it.cantidad,
+      costounit: it.costounit,
+      unidad: it.unidad,
+      total: it.totalLinea,
+      inconsistente,
+    };
+
+    const item = mapearItem(linea, indice, confianza);
+
+    if (inconsistente) {
+      advertencias.push(
+        `Línea "${it.descripcion}": cantidad × costo no coincide con el total ` +
+          `(${it.cantidad} × ${it.costounit} ≠ ${it.totalLinea}). Verifique el costo.`
+      );
+    }
+    return item;
+  });
+
+  if (items.length === 0) {
+    advertencias.push("No se detectaron líneas de producto en el documento.");
+  }
+
+  const sinMapear = items.filter((i) => i.productoid === null).length;
+  if (sinMapear > 0) {
+    advertencias.push(
+      `${sinMapear} de ${items.length} producto(s) no pudieron asociarse al catálogo.`
+    );
+  }
+
+  const requiereRevisionManual =
+    confianza < UMBRAL_CONFIANZA_GLOBAL ||
+    items.length === 0 ||
+    items.some((i) => i.requiereRevision);
+
+  return {
+    confianza,
+    motor: MOTOR_IA,
+    textoCrudo: "",
+    comprobante,
+    proveedor,
+    items,
+    advertencias,
+    requiereRevisionManual,
+  };
+}
+
+/** Resultado de `escanearFactura`: el DTO listo o la señal de "sin texto". */
+export type SalidaEscaneoImagen =
+  | { tipo: "ok"; escaneo: EscaneoOcrDTO }
+  | { tipo: "sin_texto"; textoCrudo: string; confianza: number };
+
+/**
+ * Punto de entrada de `POST /api/movimientos/escanear`.
+ *
+ * Estrategia:
+ *  1. **OpenAI Vision** (`gpt-4o-mini`) si `OPENAI_API_KEY` está configurada.
+ *  2. Si la clave falta o la llamada falla (red/HTTP/JSON/timeout), **cae
+ *     automáticamente** al pipeline local de Tesseract, sin romper el endpoint.
+ *
+ * En ambos caminos el resultado se cruza contra PostgreSQL con las mismas
+ * funciones, por lo que el DTO devuelto es idéntico.
+ */
+export async function escanearFactura(
+  prisma: PrismaClient,
+  entrada: {
+    imagen: Buffer;
+    mime?: string;
+    proveedorId?: string | null;
+  }
+): Promise<SalidaEscaneoImagen> {
+  if (iaDisponible()) {
+    try {
+      const extraccion = await extraerConOpenAI(entrada.imagen, entrada.mime);
+      const escaneo = await interpretarExtraccionIA(prisma, extraccion, entrada.proveedorId);
+      return { tipo: "ok", escaneo };
+    } catch (error) {
+      // Fallback silencioso (con log): el endpoint nunca se cae por OpenAI.
+      const motivo =
+        error instanceof Error ? error.message : "error desconocido en la extracción con IA";
+      console.warn(`[escaneo] OpenAI falló, se usa Tesseract como respaldo: ${motivo}`);
+    }
+  }
+
+    // --- Respaldo local: pipeline de Tesseract existente ---
+  let textoCrudo: string;
+  let confianza: number;
+  try {
+    ({ textoCrudo, confianza } = await extraerTexto(entrada.imagen));
+  } catch (error) {
+    // Imagen corrupta / formato no soportado / timeout de Tesseract:
+    // se responde "sin texto" (422), no un 500. Es un fallo del documento,
+    // no del servidor.
+    if (error instanceof OcrError || error instanceof OcrTimeoutError) {
+      console.warn(`[escaneo] Tesseract no pudo procesar la imagen: ${error.message}`);
+      return { tipo: "sin_texto", textoCrudo: "", confianza: 0 };
+    }
+    throw error;
+  }
+
+  const resultado = await interpretarEscaneo(prisma, {
+    textoCrudo,
+    confianza,
+    proveedorId: entrada.proveedorId ?? null,
+  });
+
+  if (resultado.tipo === "sin_texto") {
+    return { tipo: "sin_texto", textoCrudo: resultado.textoCrudo, confianza: resultado.confianza };
+  }
+  return { tipo: "ok", escaneo: resultado.escaneo };
 }

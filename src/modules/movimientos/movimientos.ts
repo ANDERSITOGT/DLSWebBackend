@@ -13,7 +13,7 @@ import {
   type MovimientoTipo,
   type MovimientoEstado,
 } from "./movimientosService";
-import { extraerTexto, interpretarEscaneo } from "./ocrService";
+import { escanearFactura } from "./ocrService";
 import {
   aNumero as aNumeroValuacion,
   normalizarPrecioref as normalizarPreciorefValuacion,
@@ -120,14 +120,14 @@ router.post(
         });
       }
 
-      const proveedorIdRaw = (req.body?.proveedorId ?? "").toString().trim();
+            const proveedorIdRaw = (req.body?.proveedorId ?? "").toString().trim();
       const proveedorId = proveedorIdRaw.length > 0 ? proveedorIdRaw : null;
 
-      const { textoCrudo, confianza } = await extraerTexto(archivo.buffer);
-
-      const resultado = await interpretarEscaneo(prisma, {
-        textoCrudo,
-        confianza,
+      // Motor principal: OpenAI Vision (gpt-4o-mini).
+      // Respaldo automático: pipeline local de Tesseract + parser GT/FEL.
+      const resultado = await escanearFactura(prisma, {
+        imagen: archivo.buffer,
+        mime: archivo.mimetype,
         proveedorId,
       });
 
