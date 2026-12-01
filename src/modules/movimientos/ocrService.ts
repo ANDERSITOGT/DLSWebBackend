@@ -1,5 +1,51 @@
 import path from "path";
 import type { PrismaClient } from "@prisma/client";
+import { normalizarComprobante } from "./core/comprobante";
+
+/** Mensaje de advertencia por factura ya registrada (alerta temprana del OCR). */
+const ADVERTENCIA_FACTURA_DUPLICADA =
+  "Esta factura ya fue registrada anteriormente. Verifica el número de comprobante antes de continuar.";
+
+/**
+ * Alerta temprana: comprueba si el comprobante leído ya existe en la BD y, de
+ * ser así, añade una advertencia al escaneo para que el operador lo sepa
+ * **antes** de intentar guardar el ingreso.
+ *
+ * Reutiliza `normalizarComprobante` (la misma normalización que la persistencia
+ * y el índice único) para que `"00363"` y `"363"` colisionen igual. Es solo
+ * informativa: la barrera definitiva es el 409 `FACTURA_DUPLICADA` del backend.
+ */
+async function advertirFacturaDuplicada(
+  prisma: PrismaClient,
+  comprobante: ComprobanteOcrDTO,
+  proveedorId: string | null | undefined
+): Promise<string[]> {
+  const norm = normalizarComprobante({
+    numero: comprobante.numero,
+    serie: comprobante.serie,
+    uuid: comprobante.uuid,
+  });
+
+  const condiciones: { uuid?: string; proveedorid?: string; numero?: string; serie?: string | null }[] = [];
+  if (norm.uuid) condiciones.push({ uuid: norm.uuid });
+  if (proveedorId && norm.numero) {
+    condiciones.push({ proveedorid: proveedorId, numero: norm.numero, serie: norm.serie });
+  }
+  if (condiciones.length === 0) return [];
+
+  const existente = await prisma.comprobante_fiscal.findFirst({
+    where: { OR: condiciones },
+    select: { documento: { select: { consecutivo: true } } },
+  });
+  if (!existente) return [];
+
+  const consecutivo = existente.documento?.consecutivo;
+  return [
+    consecutivo
+      ? `Esta factura ya fue registrada anteriormente en el movimiento ${consecutivo}. Verifícala antes de continuar.`
+      : ADVERTENCIA_FACTURA_DUPLICADA,
+  ];
+}
 
 // =============================================================================
 // Tipos del contrato (§4.1 API_BACKEND.md)
@@ -1534,7 +1580,14 @@ export async function interpretarEscaneo(
     items.length === 0 ||
     items.some((i) => i.requiereRevision);
 
-    return {
+  // Alerta temprana de factura duplicada (solo informativa; la barrera real
+  // es el 409 FACTURA_DUPLICADA al registrar el ingreso).
+  const advDuplicado = await advertirFacturaDuplicada(prisma, comprobante, proveedor?.id).catch(
+    () => [] as string[]
+  );
+  advertencias.push(...advDuplicado);
+
+  return {
     tipo: "ok",
     escaneo: {
       confianza: entrada.confianza,
@@ -1658,6 +1711,12 @@ export async function interpretarExtraccionIA(
     confianza < UMBRAL_CONFIANZA_GLOBAL ||
     items.length === 0 ||
     items.some((i) => i.requiereRevision);
+
+  // Alerta temprana de factura duplicada (solo informativa).
+  const advDuplicado = await advertirFacturaDuplicada(prisma, comprobante, proveedor?.id).catch(
+    () => [] as string[]
+  );
+  advertencias.push(...advDuplicado);
 
   return {
     confianza,

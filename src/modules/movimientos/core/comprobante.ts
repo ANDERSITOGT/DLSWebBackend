@@ -1,0 +1,95 @@
+// =============================================================================
+// Normalización de comprobantes fiscales (protección anti-duplicado)
+// =============================================================================
+/**
+ * Forma canónica de un comprobante fiscal. Es la MISMA que se persiste en
+ * `comprobante_fiscal` y la que se compara contra el índice único funcional de
+ * PostgreSQL, de modo que dos representaciones distintas de la misma factura
+ * (`"00363"` vs `"363"`, `"fc"` vs `"FC "`, espacios sobrantes, minúsculas…)
+ * colisionan siempre.
+ */
+export type ComprobanteNormalizado = {
+  /** Número sin ceros a la izquierda; `null` si viene vacío. */
+  numero: string | null;
+  /** Serie en mayúsculas; `null` si viene vacía. */
+  serie: string | null;
+  /** UUID FEL en mayúsculas; `null` si viene vacío. */
+  uuid: string | null;
+};
+
+/** Texto opcional: `trim()` y `null` si queda vacío. */
+function textoOpcional(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  const limpio = String(value).trim();
+  return limpio.length > 0 ? limpio : null;
+}
+
+/**
+ * Normaliza un número de comprobante:
+ *
+ *  - `trim()` + mayúsculas (una serie/número `"a-12"` y `"A-12"` son iguales).
+ *  - Si es **puramente numérico** (`"00363"`) se eliminan los ceros
+ *    innecesarios a la izquierda → `"363"`, para que `"00363"` y `"363"` se
+ *    detecten como la misma factura. Un número de puros ceros (`"000"`) queda
+ *    como `"0"` en lugar de desaparecer.
+ *  - Los números alfanuméricos (`"A-00363"`) se dejan tal cual: no hay una
+ *    forma segura de saber si el cero inicial es significativo.
+ */
+export function normalizarNumeroComprobante(value: unknown): string | null {
+  const texto = textoOpcional(value);
+  if (!texto) return null;
+
+  const mayusculas = texto.toUpperCase();
+  if (/^\d+$/.test(mayusculas)) {
+    // `replace(/^0+(?=\d)/, "")` conserva un último dígito: "000" -> "0".
+    return mayusculas.replace(/^0+(?=\d)/, "");
+  }
+  return mayusculas;
+}
+
+/**
+ * Normaliza serie / UUID: `trim()` + mayúsculas, `null` si queda vacío.
+ */
+export function normalizarTextoComprobante(value: unknown): string | null {
+  const texto = textoOpcional(value);
+  return texto ? texto.toUpperCase() : null;
+}
+
+/**
+ * Normaliza los tres campos que identifican un comprobante fiscal.
+ *
+ * Función **pura** (sin acceso a BD ni efectos secundarios) usada tanto por
+ * `POST /api/movimientos/escanear` (alerta temprana) como por
+ * `POST /api/movimientos/ingreso` (persistencia + validación previa), de forma
+ * que la comparación sea idéntica en ambos caminos.
+ *
+ * ```ts
+ * normalizarComprobante({ numero: " 00363 ", serie: " fc ", uuid: null });
+ * // -> { numero: "363", serie: "FC", uuid: null }
+ * ```
+ */
+export function normalizarComprobante(entrada: {
+  numero?: unknown;
+  serie?: unknown;
+  uuid?: unknown;
+}): ComprobanteNormalizado {
+  return {
+    numero: normalizarNumeroComprobante(entrada?.numero),
+    serie: normalizarTextoComprobante(entrada?.serie),
+    uuid: normalizarTextoComprobante(entrada?.uuid),
+  };
+}
+
+/**
+ * Llave de comparación `(proveedorid, numero, serie)` con la serie vacía
+ * colapsada a `""` (igual que el `COALESCE(serie, '')` del índice único).
+ * Devuelve `null` si no hay proveedor o número: en ese caso la factura no
+ * puede duplicarse (no hay índice que la cubra).
+ */
+export function llaveComprobante(
+  proveedorId: string | null | undefined,
+  comprobante: ComprobanteNormalizado
+): string | null {
+  if (!proveedorId || !comprobante.numero) return null;
+  return `${proveedorId}|${comprobante.numero}|${comprobante.serie ?? ""}`;
+}

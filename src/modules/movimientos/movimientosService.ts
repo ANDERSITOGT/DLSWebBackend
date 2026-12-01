@@ -18,6 +18,16 @@ import {
   parsearFechaNegocio,
   parsearFechaNegocioOpcional,
 } from "../../core/tiempo";
+import { normalizarComprobante } from "./core/comprobante";
+
+/**
+ * Mensaje único para el 409 `FACTURA_DUPLICADA` (factura ya registrada).
+ * Lo reutilizan el servicio y la capa HTTP, para que el texto sea idéntico
+ * tanto si la detección viene del `findFirst` previo como del índice único
+ * (error P2002 de Prisma).
+ */
+export const MENSAJE_FACTURA_DUPLICADA =
+  "Esta factura ya fue registrada para este proveedor.";
 
 // =============================
 // Error de negocio tipado
@@ -750,19 +760,26 @@ export const movimientosService = {
         // de `comprobante_fiscal` sean consistentes frente a otras peticiones.
         // ---------------------------------------------------------------
         if (proveedorId && factura) {
+          // Detección con la MISMA forma canónica que el índice único:
+          // número sin ceros a la izquierda y serie/UUID en mayúsculas, para
+          // que "00363" y "363" (o serie "fc" vs "FC") colisionen igual.
+          const comprobanteNorm = normalizarComprobante({
+            numero: factura,
+            serie,
+            uuid: uuidFiscal,
+          });
+
           const duplicado = await tx.comprobante_fiscal.findFirst({
-            where: serie
-              ? { numero: factura, serie, documento: { proveedorid: proveedorId } }
-              : { numero: factura, documento: { proveedorid: proveedorId } },
+            where: {
+              proveedorid: proveedorId,
+              numero: comprobanteNorm.numero ?? factura,
+              ...(comprobanteNorm.serie ? { serie: comprobanteNorm.serie } : { serie: null }),
+            },
             select: { id: true, documentoid: true },
           });
 
           if (duplicado) {
-            throw new MovimientoError(
-              "Esta factura ya fue registrada para este proveedor",
-              409,
-              "FACTURA_DUPLICADA"
-            );
+            throw new MovimientoError(MENSAJE_FACTURA_DUPLICADA, 409, "FACTURA_DUPLICADA");
           }
         }
 
@@ -807,14 +824,23 @@ export const movimientosService = {
         // Comprobante fiscal (solo si hay proveedor + número de factura)
         let comprobante: IngresoDocumentoDTO["comprobanteFiscal"] = null;
         if (proveedorId && factura) {
+          // Se persisten los valores normalizados (misma forma que indexa el
+          // índice único anti-duplicado) y se copia el proveedor emisor para
+          // que el comprobante quede consultable por `proveedorid`.
+          const comprobanteNorm = normalizarComprobante({
+            numero: factura,
+            serie,
+            uuid: uuidFiscal,
+          });
           const cf = await tx.comprobante_fiscal.create({
             data: {
               documentoid: docCreado.id,
+              proveedorid: proveedorId,
               tipocomprobante: tipoComprobante,
               nitemisor: proveedor?.nit ?? "CF",
-              numero: factura,
-              serie,
-              uuid: uuidFiscal,
+              numero: comprobanteNorm.numero ?? factura,
+              serie: comprobanteNorm.serie,
+              uuid: comprobanteNorm.uuid,
               fechaemision: fechaValida,
             },
             select: { id: true, tipocomprobante: true, numero: true, serie: true, nitemisor: true },

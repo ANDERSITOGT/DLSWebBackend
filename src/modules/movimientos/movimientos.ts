@@ -7,6 +7,7 @@ import { requireRole } from "../../core/middlewares/roles";
 import {
   movimientosService,
   MovimientoError,
+  MENSAJE_FACTURA_DUPLICADA,
   normalizarRangoFechas,
   LIMITE_PAGINA_DEFAULT,
   type MovimientosFiltros,
@@ -199,11 +200,12 @@ router.post("/ingreso", authenticateToken, requireRole("ADMIN", "BODEGUERO"), as
       });
     }
 
-    // Violación de unicidad/lógica detectada por Prisma
+    // Violación de unicidad detectada por Prisma (índices únicos de
+    // `comprobante_fiscal`): mismo contrato 409 FACTURA_DUPLICADA.
     if (error instanceof Prisma.PrismaClientKnownRequestError) {
       if (error.code === "P2002") {
         return res.status(409).json({
-          message: "Esta factura ya fue registrada para este proveedor",
+          message: MENSAJE_FACTURA_DUPLICADA,
           codigo: "FACTURA_DUPLICADA",
         });
       }
