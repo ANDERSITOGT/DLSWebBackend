@@ -24,6 +24,9 @@ function textoOpcional(value: unknown): string | null {
   return limpio.length > 0 ? limpio : null;
 }
 
+/** Textos de relleno históricos que no son un número de factura real. */
+const PLACEHOLDERS_SIN_NUMERO = new Set(["0", "SIN RECIBO", "SIN FACTURA", "SIN COMPROBANTE", "S/N", "SN", "N/A", "NA", "NINGUNO", "-", "."]);
+
 /**
  * Normaliza un número de comprobante:
  *
@@ -33,7 +36,8 @@ function textoOpcional(value: unknown): string | null {
  *    detecten como la misma factura.
  *  - Los números alfanuméricos (`"A-00363"`) se dejan tal cual: no hay una
  *    forma segura de saber si el cero inicial es significativo.
- *  - **Valores de relleno** (`""` o solo ceros, p. ej. `"0"`, `"000"`) se
+ *  - **Valores de relleno** (`""`, solo ceros como `"0"`/`"000"`, o textos
+ *    como `"SIN RECIBO"`, ver `PLACEHOLDERS_SIN_NUMERO`) se
  *    tratan como "sin número de factura": devuelven `null`, de modo que no
  *    participan en la validación de duplicados ni bloquearían el índice único
  *    parcial de producción.
@@ -43,6 +47,7 @@ export function normalizarNumeroComprobante(value: unknown): string | null {
   if (!texto) return null;
 
   const mayusculas = texto.toUpperCase();
+  if (PLACEHOLDERS_SIN_NUMERO.has(mayusculas)) return null;
   if (/^\d+$/.test(mayusculas)) {
     const sinCeros = mayusculas.replace(/^0+(?=\d)/, "");
     // Solo ceros ("0", "000"…) = relleno, no es un número de factura real.

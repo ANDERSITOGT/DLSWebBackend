@@ -78,15 +78,15 @@ CREATE INDEX IF NOT EXISTS "idx_comprobante_fiscal_proveedor"
 -- Índice ÚNICO funcional: una factura por proveedor + número + serie.
 -- La serie se colapsa con COALESCE para que `NULL` y `''` sean equivalentes.
 -- Solo aplica a comprobantes con proveedor y número REAL: los históricos sin
--- proveedor identificado y los números de relleno ('' o '0', p. ej. facturas
--- capturadas sin número) quedan FUERA del índice (WHERE parcial), de modo que
+-- proveedor identificado y los números de relleno ('', '0', 'SIN RECIBO', etc.;
+-- facturas capturadas sin número) quedan FUERA del índice (WHERE parcial), de modo que
 -- varios comprobantes con número de relleno no colisionan ni bloquean la
 -- creación del índice en producción.
 CREATE UNIQUE INDEX IF NOT EXISTS "comprobante_fiscal_proveedor_numero_serie_uq"
   ON "comprobante_fiscal" ("proveedorid", "numero", COALESCE("serie", ''))
   WHERE "proveedorid" IS NOT NULL
     AND "numero" IS NOT NULL
-    AND "numero" NOT IN ('', '0');
+    AND "numero" NOT IN ('', '0', 'SIN RECIBO', 'SIN FACTURA', 'SIN COMPROBANTE', 'S/N', 'SN', 'N/A', 'NA', 'NINGUNO', '-', '.');
 
 -- Índice ÚNICO parcial del UUID FEL: un DTE no puede registrarse dos veces,
 -- aunque se capture con otro proveedor o con otro número.
@@ -102,7 +102,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS "comprobante_fiscal_uuid_uq"
 --        COUNT(*) AS repeticiones, ARRAY_AGG("documentoid") AS documentos
 -- FROM "comprobante_fiscal"
 -- WHERE "proveedorid" IS NOT NULL AND "numero" IS NOT NULL
---   AND "numero" NOT IN ('', '0')
+--   AND "numero" NOT IN ('', '0', 'SIN RECIBO', 'SIN FACTURA', 'SIN COMPROBANTE', 'S/N', 'SN', 'N/A', 'NA', 'NINGUNO', '-', '.')
 -- GROUP BY 1, 2, 3 HAVING COUNT(*) > 1;
 --
 -- SELECT "uuid", COUNT(*) AS repeticiones, ARRAY_AGG("documentoid") AS documentos
