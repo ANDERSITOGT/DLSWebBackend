@@ -1,6 +1,7 @@
 import { Router, Response } from "express";
 import prisma from "../../core/prisma";
 import { authenticateToken, AuthRequest } from "../../core/middlewares/auth";
+import { CicloLoteError } from "../../core/ciclosLote";
 import solicitudesService, {
   SolicitudError,
   ESTADOS_SOLICITUD,
@@ -49,6 +50,12 @@ function leerString(valor: unknown): string | undefined {
  * - Cualquier otro -> 500 generico sin filtrar detalles internos.
  */
 function responderError(res: Response, error: unknown, contexto: string) {
+  if (error instanceof CicloLoteError) {
+    return res.status(error.statusCode).json({
+      message: error.message,
+      codigo: error.codigo,
+    });
+  }
   if (error instanceof SolicitudError) {
     return res.status(error.statusCode).json({
       message: error.message,
@@ -178,6 +185,18 @@ router.post("/", authenticateToken, async (req: AuthRequest, res: Response) => {
         const rawProductoId = item?.productoid || item?.productoId;
         const rawUnidadId = item?.unidadid || item?.unidadId;
         const rawLoteId = item?.loteid || item?.loteId;
+        const rawCicloLoteId = item?.cicloLoteId ?? item?.ciclo_loteid;
+        if (
+          rawCicloLoteId !== undefined &&
+          rawCicloLoteId !== null &&
+          typeof rawCicloLoteId !== "string"
+        ) {
+          throw new SolicitudError(
+            "El ciclo del lote debe ser un identificador válido.",
+            400,
+            "CICLO_LOTE_ID_INVALIDO",
+          );
+        }
 
         if (!rawProductoId) {
           throw new SolicitudError(
@@ -220,6 +239,7 @@ router.post("/", authenticateToken, async (req: AuthRequest, res: Response) => {
           unidadid: unidadIdFinal,
           cantidad: cantidadFinal,
           loteid: rawLoteId || null,
+          ciclo_loteid: typeof rawCicloLoteId === "string" ? rawCicloLoteId.trim() || null : null,
           notas: item?.notas || "",
         };
       })

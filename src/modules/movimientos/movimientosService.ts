@@ -19,6 +19,7 @@ import {
   parsearFechaNegocioOpcional,
 } from "../../core/tiempo";
 import { normalizarComprobante } from "./core/comprobante";
+import { resolverCicloLote } from "../../core/ciclosLote";
 
 /**
  * Mensaje único para el 409 `FACTURA_DUPLICADA` (factura ya registrada).
@@ -104,6 +105,7 @@ export type ComprobanteRefDTO = {
   numero: string;
   serie: string | null;
 } | null;
+type EstadoCicloDTO = "ABIERTO" | "CERRADO" | null;
 
 /** Fila del listado paginado (`GET /api/movimientos`). */
 export type MovimientoResumenDTO = {
@@ -127,6 +129,15 @@ export type MovimientoResumenDTO = {
   totalProductos: number;
   /** Hasta `RESUMEN_PRODUCTOS_MAX` nombres de producto, sin repetir. */
   resumenProductos: string[];
+  productosDetalle: Array<{
+    productoNombre: string;
+    loteId: string | null;
+    loteCodigo: string | null;
+    cicloLoteId: string | null;
+    cicloCodigo: string | null;
+    cicloEstado: EstadoCicloDTO;
+    activo: boolean | null;
+  }>;
 
   /** `null` si el rol no puede ver importes o ninguna línea tiene costo. */
   montoTotal: number | null;
@@ -154,6 +165,10 @@ export type ProductoEnMovimientoDTO = {
   unidadId: string;
   loteCodigo: string | null;
   loteId: string | null;
+  cicloLoteId: string | null;
+  cicloCodigo: string | null;
+  cicloEstado: EstadoCicloDTO;
+  activo: boolean | null;
   fincaNombre: string | null;
   notas: string | null;
   /** `null` si el rol no puede ver importes o la línea no tiene costo. */
@@ -198,6 +213,8 @@ export type IngresoItemInput = {
   cantidad?: unknown;
   costo?: unknown;
   loteId?: string | null;
+  cicloLoteId?: string | null;
+  ciclo_loteid?: string | null;
   /** Precio de referencia del producto al momento del ingreso (informativo). */
   precioref?: unknown;
 };
@@ -221,6 +238,10 @@ export type IngresoLineaResultadoDTO = {
   costoUnitario: number;
   unidad: string;
   loteId: string | null;
+  cicloLoteId: string | null;
+  cicloCodigo: string | null;
+  cicloEstado: EstadoCicloDTO;
+  activo: boolean | null;
   preciorefActualizado: number;
 };
 
@@ -512,7 +533,13 @@ const INCLUDE_RESUMEN = {
   usuario_documento_creadoridTousuario: { select: { id: true, nombre: true } },
   comprobante_fiscal: { select: { tipocomprobante: true, numero: true, serie: true } },
   documento_item: {
-    select: { cantidad: true, costounit: true, producto: { select: { nombre: true } } },
+    select: {
+      cantidad: true,
+      costounit: true,
+      producto: { select: { nombre: true } },
+      lote: { select: { id: true, codigo: true, activo: true } },
+      ciclo_lote: { select: { id: true, codigo: true, estado: true } },
+    },
   },
 } as const;
 
@@ -588,6 +615,15 @@ function aResumen(d: DocumentoParaResumen, verCostos: boolean): MovimientoResume
 
     totalProductos: d.documento_item.length,
     resumenProductos: nombresUnicos.slice(0, RESUMEN_PRODUCTOS_MAX),
+    productosDetalle: d.documento_item.map((item) => ({
+      productoNombre: item.producto?.nombre ?? "",
+      loteId: item.lote?.id ?? null,
+      loteCodigo: item.lote?.codigo ?? null,
+      cicloLoteId: item.ciclo_lote?.id ?? null,
+      cicloCodigo: item.ciclo_lote?.codigo ?? null,
+      cicloEstado: item.ciclo_lote?.estado ?? null,
+      activo: item.lote?.activo ?? null,
+    })),
     montoTotal,
     observacion: d.observacion ?? null,
 
@@ -653,7 +689,14 @@ export const movimientosService = {
     }
 
     // Normalizar y validar cada línea ANTES de abrir la transacción
-    const lineas: { productoId: string; cantidad: number; costo: number; costoOmitido: boolean; loteId: string | null }[] = [];
+    const lineas: {
+      productoId: string;
+      cantidad: number;
+      costo: number;
+      costoOmitido: boolean;
+      loteId: string | null;
+      cicloLoteId: string | null;
+    }[] = [];
 
     items.forEach((item, index) => {
       const n = index + 1;
@@ -685,8 +728,15 @@ export const movimientosService = {
       }
 
       const loteId = textoOpcional(item?.loteId);
+      const cicloLoteId = textoOpcional(item?.cicloLoteId ?? item?.ciclo_loteid);
+      if (cicloLoteId && !UUID_REGEX.test(cicloLoteId)) {
+        throw errorValidacion(
+          `Línea ${n}: 'cicloLoteId' no tiene un formato válido.`,
+          "CICLO_LOTE_ID_INVALIDO",
+        );
+      }
 
-      lineas.push({ productoId, cantidad, costo, costoOmitido, loteId });
+      lineas.push({ productoId, cantidad, costo, costoOmitido, loteId, cicloLoteId });
     });
 
     const proveedorId = textoOpcional(input.proveedorId);
@@ -754,6 +804,17 @@ export const movimientosService = {
     // ---------- 4. Escritura transaccional ----------
     const documento = await prisma.$transaction(
       async (tx) => {
+        const lineasConCiclo = await Promise.all(
+          lineas.map(async (linea) => ({
+            ...linea,
+            ciclo: await resolverCicloLote(tx, {
+              loteId: linea.loteId,
+              cicloLoteId: linea.cicloLoteId,
+              exigirAbierto: !!linea.loteId && !linea.cicloLoteId,
+            }),
+          })),
+        );
+
         // ---------------------------------------------------------------
         // Anti-duplicado INTRA-transacción.
         // Se ejecuta dentro de la tx para que el `findFirst` y el `create`
@@ -892,7 +953,7 @@ export const movimientosService = {
           cppPorProducto.set(productoId, cppNuevo);
         }
 
-        for (const linea of lineas) {
+        for (const linea of lineasConCiclo) {
           const producto = productosMap.get(linea.productoId)!;
 
           await tx.documento_item.create({
@@ -909,6 +970,7 @@ export const movimientosService = {
                   : new Prisma.Decimal(cppPorProducto.get(linea.productoId)!),
               unidadid: producto.unidadid,
               loteid: linea.loteId,
+              ciclo_loteid: linea.ciclo?.id ?? null,
             },
           });
 
@@ -919,6 +981,10 @@ export const movimientosService = {
             costoUnitario: linea.costo,
             unidad: producto.unidadid,
             loteId: linea.loteId,
+            cicloLoteId: linea.ciclo?.id ?? null,
+            cicloCodigo: linea.ciclo?.codigo ?? null,
+            cicloEstado: linea.ciclo?.estado ?? null,
+            activo: linea.ciclo?.lote.activo ?? null,
             preciorefActualizado: 0, // se completa tras actualizar `precioref`
           });
         }
@@ -1046,6 +1112,7 @@ export const movimientosService = {
             producto: true,
             unidad: true,
             lote: { include: { finca: true } },
+            ciclo_lote: { select: { id: true, codigo: true, estado: true } },
           },
         },
       },
@@ -1074,6 +1141,9 @@ export const movimientosService = {
       const unidad = item.unidad?.abreviatura ?? "";
       const loteCodigo = item.lote?.codigo ?? null;
       const loteId = item.lote?.id ?? null;
+      const cicloLoteId = item.ciclo_lote?.id ?? null;
+      const cicloCodigo = item.ciclo_lote?.codigo ?? null;
+      const cicloEstado = item.ciclo_lote?.estado ?? null;
       const fincaNombre = item.lote?.finca?.nombre ?? null;
       const costoLinea = verCostos ? aNumero(item.costounit) : null;
 
@@ -1087,6 +1157,10 @@ export const movimientosService = {
         unidadId: item.unidad?.id ?? "",
         loteCodigo,
         loteId,
+        cicloLoteId,
+        cicloCodigo,
+        cicloEstado,
+        activo: item.lote?.activo ?? null,
         fincaNombre,
         notas: item.notas ?? null,
         costounit: costoLinea,

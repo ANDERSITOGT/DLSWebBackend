@@ -33,7 +33,18 @@ router.get("/catalogo", authenticateToken, async (req: AuthRequest, res: Respons
 router.get("/:id", authenticateToken, async (req: AuthRequest, res: Response) => {
   try {
     const usuario = { id: req.user!.id, rol: req.user!.rol };
-    const data = await lotesService.getDetalleLoteFull(req.params.id, usuario);
+    const rawCicloLoteId = req.query.cicloLoteId;
+    if (rawCicloLoteId !== undefined && typeof rawCicloLoteId !== "string") {
+      return res.status(400).json({
+        message: "El filtro cicloLoteId debe ser un identificador.",
+        codigo: "CICLO_LOTE_ID_INVALIDO",
+      });
+    }
+    const data = await lotesService.getDetalleLoteFull(
+      req.params.id,
+      usuario,
+      rawCicloLoteId,
+    );
     res.json(data);
   } catch (error: any) {
     // Si el error es de permisos (403 simulado) o no encontrado (404)

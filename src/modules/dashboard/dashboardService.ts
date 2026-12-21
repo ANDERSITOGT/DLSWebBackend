@@ -560,8 +560,19 @@ async function dashboardCosechas(
       },
     }),
     prisma.lote.findMany({
-      where: { estado: "ABIERTO" },
-      select: { id: true, areametroslineales: true },
+      where: {
+        activo: true,
+        estado: "ABIERTO",
+        ciclo_lote: { some: { estado: "ABIERTO" } },
+      },
+      select: {
+        id: true,
+        areametroslineales: true,
+        ciclo_lote: {
+          where: { estado: "ABIERTO" },
+          select: { id: true, codigo: true, estado: true },
+        },
+      },
     }),
   ]);
 

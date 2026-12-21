@@ -4,6 +4,7 @@ import {
   inicioDelDiaGT,
   finDelDiaGT,
 } from "../../core/tiempo";
+import { resolverCicloLote } from "../../core/ciclosLote";
 
 /** Tipos de `Prisma` que se pueden actualizar en una edición crítica. */
 type CambiosDocumento = Record<string, unknown>;
@@ -130,10 +131,13 @@ export const edicionCriticaService = {
             producto: { select: { nombre: true, codigo: true } },
             lote: {
               select: { 
+                id: true,
                 codigo: true, 
+                activo: true,
                 finca: { select: { nombre: true } } 
               }
             },
+            ciclo_lote: { select: { id: true, codigo: true, estado: true } },
             unidad: { select: { id: true, abreviatura: true } } 
           }
         }
@@ -143,7 +147,16 @@ export const edicionCriticaService = {
     const total = await prisma.documento.count({ where: whereDocumento });
 
     return {
-      data: documentos,
+      data: documentos.map((documento) => ({
+        ...documento,
+        documento_item: documento.documento_item.map((item) => ({
+          ...item,
+          cicloLoteId: item.ciclo_lote?.id ?? null,
+          cicloCodigo: item.ciclo_lote?.codigo ?? null,
+          cicloEstado: item.ciclo_lote?.estado ?? null,
+          activo: item.lote?.activo ?? null,
+        })),
+      })),
       meta: {
         total,
         page,
@@ -208,6 +221,29 @@ export const edicionCriticaService = {
             throw new Error(`Error Crítico: No se detectó la unidad de medida para el producto seleccionado (ID Producto: ${itemModificado.productoid}).`);
         }
 
+        const itemAnterior = itemModificado.id
+          ? estadoAnterior.documento_item.find((item) => item.id === itemModificado.id)
+          : undefined;
+        if (itemModificado.id && !itemAnterior) {
+          throw new Error("El ítem que se intenta editar no pertenece al documento.");
+        }
+
+        const loteid =
+          itemModificado.loteid !== undefined
+            ? itemModificado.loteid
+            : itemAnterior?.loteid ?? null;
+        const cicloExplicito =
+          itemModificado.cicloLoteId !== undefined ||
+          itemModificado.ciclo_loteid !== undefined;
+        const cicloSolicitado = cicloExplicito
+          ? itemModificado.cicloLoteId ?? itemModificado.ciclo_loteid ?? null
+          : itemAnterior?.ciclo_loteid ?? null;
+        const ciclo = await resolverCicloLote(tx, {
+          loteId: loteid,
+          cicloLoteId: cicloSolicitado,
+          exigirAbierto: !itemAnterior && !!loteid && !cicloExplicito,
+        });
+
         if (itemModificado.id) {
           // Actualizar item existente
           await tx.documento_item.update({
@@ -216,7 +252,8 @@ export const edicionCriticaService = {
               cantidad: itemModificado.cantidad,
               productoid: itemModificado.productoid,
               unidadid: itemModificado.unidadid, 
-              loteid: itemModificado.loteid,
+              loteid,
+              ciclo_loteid: ciclo?.id ?? null,
               notas: itemModificado.notas
             }
           });
@@ -227,7 +264,8 @@ export const edicionCriticaService = {
               documentoid: documentoId,
               productoid: itemModificado.productoid,
               unidadid: itemModificado.unidadid,
-              loteid: itemModificado.loteid,
+              loteid,
+              ciclo_loteid: ciclo?.id ?? null,
               cantidad: itemModificado.cantidad,
               notas: itemModificado.notas
             }
@@ -238,14 +276,33 @@ export const edicionCriticaService = {
       // 4. Tomar la "Fotografía" del Estado Nuevo
       const estadoNuevo = await tx.documento.findUnique({
         where: { id: documentoId },
-        include: { documento_item: true }
+        include: {
+          documento_item: {
+            include: {
+              lote: { select: { activo: true } },
+              ciclo_lote: { select: { id: true, codigo: true, estado: true } },
+            },
+          },
+        },
       });
+      const estadoNuevoConAliases = estadoNuevo
+        ? {
+            ...estadoNuevo,
+            documento_item: estadoNuevo.documento_item.map((item) => ({
+              ...item,
+              cicloLoteId: item.ciclo_lote?.id ?? null,
+              cicloCodigo: item.ciclo_lote?.codigo ?? null,
+              cicloEstado: item.ciclo_lote?.estado ?? null,
+              activo: item.lote?.activo ?? null,
+            })),
+          }
+        : null;
 
       // 5. Registrar en Auditoría
       const payloadAuditoria = {
         justificacion: justificacion,
         antes: estadoAnterior,
-        despues: estadoNuevo
+        despues: estadoNuevoConAliases
       };
 
       await tx.auditoria.create({
@@ -259,7 +316,7 @@ export const edicionCriticaService = {
         }
       });
 
-      return estadoNuevo;
+      return estadoNuevoConAliases;
     });
   }
 };

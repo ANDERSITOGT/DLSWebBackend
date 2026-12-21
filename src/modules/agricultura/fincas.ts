@@ -1,6 +1,9 @@
-import { Router, Response } from "express";
+import { NextFunction, Router, Response } from "express";
+import { Prisma } from "@prisma/client";
 import prisma from "../../core/prisma";
 import { authenticateToken, AuthRequest } from "../../core/middlewares/auth";
+import { requireRole } from "../../core/middlewares/roles";
+import { CicloLoteError } from "../../core/ciclosLote";
 import { parsearFechaNegocio, parsearFechaNegocioOpcional } from "../../core/tiempo";
 
 const router = Router();
@@ -9,6 +12,17 @@ const router = Router();
 const puedeGestionar = (user: any) => {
   const rolesPermitidos = ["ADMIN", "BODEGUERO", "VISOR", "COSECHA"];
   return rolesPermitidos.includes(user?.rol);
+};
+
+const requireAdminForActivo = (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction,
+) => {
+  if (req.body?.activo !== undefined) {
+    return requireRole("ADMIN")(req, res, next);
+  }
+  next();
 };
 
 // ==========================================
@@ -20,7 +34,12 @@ router.get("/", authenticateToken, async (req: AuthRequest, res: Response) => {
       orderBy: { nombre: 'asc' },
       include: {
         lote: {
-          select: { estado: true, areamanzanas: true, areametroslineales: true }
+          select: {
+            estado: true,
+            activo: true,
+            areamanzanas: true,
+            areametroslineales: true,
+          }
         }
       }
     });
@@ -38,6 +57,7 @@ router.get("/", authenticateToken, async (req: AuthRequest, res: Response) => {
         ubicacion: f.ubicacion,
         stats: {
           totalLotes: f.lote.length,
+          lotesActivosFisicamente: f.lote.filter((l) => l.activo).length,
           activos: activos.length,
           inactivos: inactivos.length,
           areaActiva: areaActiva.toFixed(2),
@@ -81,14 +101,25 @@ router.get("/:id/lotes", authenticateToken, async (req: AuthRequest, res: Respon
       where: { fincaid: id },
       include: {
         // 👇 IMPORTANTE: Incluimos variedad aquí
-        cultivo: { select: { id: true, nombre: true, variedad: true } }
+        cultivo: { select: { id: true, nombre: true, variedad: true } },
+        ciclo_lote: {
+          where: { estado: "ABIERTO" },
+          select: { id: true, codigo: true, estado: true },
+        },
       },
       orderBy: [
         { estado: 'asc' },
         { codigo: 'asc' }
       ]
     });
-    res.json(lotes);
+    res.json(
+      lotes.map(({ ciclo_lote, ...lote }) => ({
+        ...lote,
+        cicloLoteId: ciclo_lote[0]?.id ?? null,
+        cicloCodigo: ciclo_lote[0]?.codigo ?? null,
+        cicloEstado: ciclo_lote[0]?.estado ?? null,
+      })),
+    );
   } catch (error) {
     res.status(500).json({ message: "Error cargando lotes" });
   }
@@ -134,47 +165,100 @@ router.post("/:id/lotes", authenticateToken, async (req: AuthRequest, res: Respo
 // ==========================================
 // 5. EDICIÓN EN LÍNEA (PATCH)
 // ==========================================
-router.patch("/lotes/:loteId", authenticateToken, async (req: AuthRequest, res: Response) => {
-  try {
-    if (!puedeGestionar(req.user)) return res.status(403).json({ message: "No tienes permiso." });
+router.patch(
+  "/lotes/:loteId",
+  authenticateToken,
+  requireAdminForActivo,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      if (!puedeGestionar(req.user)) {
+        return res.status(403).json({ message: "No tienes permiso." });
+      }
 
-    const { loteId } = req.params;
-    const data = req.body;
-    const updateData: any = {};
+      const { loteId } = req.params;
+      const data = req.body ?? {};
+      const updateData: any = {};
 
-    // Recálculo automático de áreas
-    if (data.areametroslineales !== undefined) {
+      if (data.activo !== undefined) {
+        if (typeof data.activo !== "boolean") {
+          return res.status(400).json({
+            message: "El campo activo debe ser booleano.",
+            codigo: "ACTIVO_INVALIDO",
+          });
+        }
+        updateData.activo = data.activo;
+      }
+
+      if (data.areametroslineales !== undefined) {
         const ml = Number(data.areametroslineales);
         updateData.areametroslineales = ml;
         updateData.areamanzanas = ml / 7000;
         updateData.areahectareas = ml / 10000;
-    }
+      }
 
-    if (data.estado !== undefined) updateData.estado = data.estado;
-    if (data.descripcion !== undefined) updateData.descripcion = data.descripcion;
+      if (data.estado !== undefined) updateData.estado = data.estado;
+      if (data.descripcion !== undefined) updateData.descripcion = data.descripcion;
 
-        if (data.fechasiembra !== undefined) {
-        // Fecha de calendario: mediodía GT para no retroceder de día.
+      if (data.fechasiembra !== undefined) {
         updateData.fechasiembra = data.fechasiembra
           ? parsearFechaNegocioOpcional(data.fechasiembra, false)
           : null;
-    }
-    if (data.fechacierre !== undefined) {
+      }
+      if (data.fechacierre !== undefined) {
         updateData.fechacierre = data.fechacierre
           ? parsearFechaNegocioOpcional(data.fechacierre, false)
           : null;
+      }
+
+      const actualizarConVerificacion = async (tx: Prisma.TransactionClient) => {
+        if (data.activo === false) {
+          const cicloAbierto = await tx.ciclo_lote.findFirst({
+            where: { loteid: loteId, estado: "ABIERTO" },
+            select: { id: true },
+          });
+          if (cicloAbierto) {
+            throw new CicloLoteError(
+              "No se puede desactivar un lote que tiene un ciclo ABIERTO.",
+              409,
+              "LOTE_CON_CICLO_ABIERTO",
+            );
+          }
+        }
+        return tx.lote.update({ where: { id: loteId }, data: updateData });
+      };
+
+      const actualizado =
+        data.activo === false
+          ? await prisma.$transaction(
+              (tx) => actualizarConVerificacion(tx),
+              { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+            )
+          : await prisma.lote.update({
+              where: { id: loteId },
+              data: updateData,
+            });
+
+      res.json(actualizado);
+    } catch (error) {
+      if (error instanceof CicloLoteError) {
+        return res.status(error.statusCode).json({
+          message: error.message,
+          codigo: error.codigo,
+        });
+      }
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === "P2034"
+      ) {
+        return res.status(409).json({
+          message: "El estado del ciclo cambió durante la operación; vuelve a intentarlo.",
+          codigo: "CONFLICTO_CONCURRENTE",
+        });
+      }
+      res.status(500).json({ message: "Error al guardar celda." });
     }
-
-    const actualizado = await prisma.lote.update({
-      where: { id: loteId },
-      data: updateData
-    });
-
-    res.json(actualizado);
-  } catch (error) {
-    res.status(500).json({ message: "Error al guardar celda." });
-  }
-});
+  },
+);
 
 router.get("/fincas-lotes", authenticateToken, async (req: AuthRequest, res: Response) => {
   try {
@@ -182,7 +266,9 @@ router.get("/fincas-lotes", authenticateToken, async (req: AuthRequest, res: Res
     const usuarioRol = req.user?.rol;
 
     let loteWhere: any = {
-        estado: "ABIERTO"
+        estado: "ABIERTO",
+        activo: true,
+        ciclo_lote: { some: { estado: "ABIERTO" } },
     };
 
     if (usuarioRol === "SOLICITANTE" && usuarioId) {
@@ -199,7 +285,12 @@ router.get("/fincas-lotes", authenticateToken, async (req: AuthRequest, res: Res
           select: {
               id: true,
               codigo: true,
-              cultivo: { select: { nombre: true } }
+              activo: true,
+              cultivo: { select: { nombre: true } },
+              ciclo_lote: {
+                where: { estado: "ABIERTO" },
+                select: { id: true, codigo: true, estado: true },
+              },
           }
         }
       }
@@ -208,7 +299,12 @@ router.get("/fincas-lotes", authenticateToken, async (req: AuthRequest, res: Res
     const fincasVisibles = fincas
         .map(f => ({
             ...f,
-            lote: f.lote || []
+            lote: (f.lote || []).map(({ ciclo_lote, ...lote }) => ({
+              ...lote,
+              cicloLoteId: ciclo_lote[0]?.id ?? null,
+              cicloCodigo: ciclo_lote[0]?.codigo ?? null,
+              cicloEstado: ciclo_lote[0]?.estado ?? null,
+            }))
         }))
         .filter(f => f.lote.length > 0);
 

@@ -4,6 +4,7 @@ import prisma from "../../core/prisma";
 import { Prisma } from "@prisma/client";
 import { authenticateToken, AuthRequest } from "../../core/middlewares/auth";
 import { requireRole } from "../../core/middlewares/roles";
+import { CicloLoteError, resolverCicloLote } from "../../core/ciclosLote";
 import {
   movimientosService,
   MovimientoError,
@@ -192,6 +193,12 @@ router.post("/ingreso", authenticateToken, requireRole("ADMIN", "BODEGUERO"), as
       message: "Ingreso registrado correctamente",
     });
   } catch (error: any) {
+    if (error instanceof CicloLoteError) {
+      return res.status(error.statusCode).json({
+        message: error.message,
+        codigo: error.codigo,
+      });
+    }
     // Errores de negocio controlados (400 / 403 / 404 / 409)
     if (error instanceof MovimientoError) {
       return res.status(error.statusCode).json({
@@ -237,7 +244,7 @@ router.post(
   requireRole("ADMIN", "BODEGUERO"),
   async (req: AuthRequest, res: Response) => {
     try {
-      const { productoId, cantidad, tipo, bodegaId, loteId, notas } = req.body ?? {};
+      const { productoId, cantidad, tipo, bodegaId, loteId, cicloLoteId, notas } = req.body ?? {};
       const userId = req.user?.id;
       if (!userId) return res.status(401).json({ message: "No autorizado" });
 
@@ -264,6 +271,7 @@ router.post(
       const cantidadFirmada = esSalida ? -cantidadAbs : cantidadAbs;
 
       const loteIdLimpio = texto(loteId);
+      const cicloLoteIdLimpio = texto(cicloLoteId);
       const bodegaIdLimpio = texto(bodegaId);
 
       const resultado = await prisma.$transaction(async (tx) => {
@@ -275,10 +283,11 @@ router.post(
         // Costo congelado obligatorio (CPP vigente).
         const costo = resolverCostoCongelado(prod);
 
-        if (loteIdLimpio) {
-          const lote = await tx.lote.findUnique({ where: { id: loteIdLimpio }, select: { id: true } });
-          if (!lote) throw new MovimientoError("Lote no encontrado", 404, "LOTE_NO_ENCONTRADO");
-        }
+        const ciclo = await resolverCicloLote(tx, {
+          loteId: loteIdLimpio,
+          cicloLoteId: cicloLoteIdLimpio,
+          exigirAbierto: !!loteIdLimpio && !cicloLoteIdLimpio,
+        });
 
         // Validación de stock físico disponible en mermas.
         if (esSalida) {
@@ -341,6 +350,7 @@ router.post(
             costounit: costo.costounit,
             precioref: costo.precioref,
             loteid: loteIdLimpio,
+            ciclo_loteid: ciclo?.id ?? null,
             notas: texto(notas) ?? `Ajuste manual (${tipoLimpio})`,
           },
         });
@@ -427,6 +437,13 @@ router.post(
 
           // Costo congelado obligatorio (CPP vigente) -> 400 PRODUCTO_SIN_COSTO si no hay.
           const costo = resolverCostoCongelado(prod);
+          const loteId = texto(item?.loteId ?? item?.loteid) ?? null;
+          const cicloLoteId = texto(item?.cicloLoteId ?? item?.ciclo_loteid) ?? null;
+          const ciclo = await resolverCicloLote(tx, {
+            loteId,
+            cicloLoteId,
+            exigirAbierto: !!loteId && !cicloLoteId,
+          });
 
           await tx.documento_item.create({
             data: {
@@ -436,6 +453,8 @@ router.post(
               cantidad: new Prisma.Decimal(cantidadAbs),
               costounit: costo.costounit,
               precioref: costo.precioref,
+              loteid: loteId,
+              ciclo_loteid: ciclo?.id ?? null,
               notas: texto(item?.notas) ?? null,
             },
           });
@@ -490,6 +509,13 @@ function texto(value: unknown): string | undefined {
 
 /** Traduce un `MovimientoError` a respuesta HTTP; devuelve `false` si no lo es. */
 function responderError(res: Response, error: any, contexto: string): boolean {
+  if (error instanceof CicloLoteError) {
+    res.status(error.statusCode).json({
+      message: error.message,
+      codigo: error.codigo,
+    });
+    return true;
+  }
   if (error instanceof MovimientoError) {
     res.status(error.statusCode).json({
       message: error.message,

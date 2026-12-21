@@ -34,6 +34,7 @@ prisma/dev.db
 prisma/dev.db-journal
 
 # Uploads, temporales y backups
+backups/
 uploads/
 tmp/
 temp/

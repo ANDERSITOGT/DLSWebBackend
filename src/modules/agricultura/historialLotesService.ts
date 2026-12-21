@@ -79,6 +79,10 @@ function calcularGastoNeto(
 export type LoteBasicDTO = {
   id: string;
   codigo: string;
+  activo: boolean;
+  cicloLoteId: string | null;
+  cicloCodigo: string | null;
+  cicloEstado: "ABIERTO" | "CERRADO" | null;
   cultivo: string;
   area: string;
   estado: "ACTIVO" | "INACTIVO";
@@ -105,6 +109,10 @@ export type AplicacionHistorialDTO = {
   cantidad: number;
   unidad: string;
   costoEstimado: number;
+  cicloLoteId: string | null;
+  cicloCodigo: string | null;
+  cicloEstado: "ABIERTO" | "CERRADO" | null;
+  activo: boolean | null;
 };
 
 export type LoteDetalleFullDTO = {
@@ -131,6 +139,10 @@ export const lotesService = {
         finca: true,
         cultivo: true,
         encargados: { include: { usuario: true } },
+        ciclo_lote: {
+          where: { estado: "ABIERTO" },
+          select: { id: true, codigo: true, estado: true },
+        },
         documento_item: {
           where: WHERE_GASTO_LOTE,
           select: {
@@ -181,6 +193,10 @@ export const lotesService = {
       const loteDTO: LoteBasicDTO = {
         id: lote.id,
         codigo: lote.codigo,
+        activo: lote.activo,
+        cicloLoteId: lote.ciclo_lote[0]?.id ?? null,
+        cicloCodigo: lote.ciclo_lote[0]?.codigo ?? null,
+        cicloEstado: lote.ciclo_lote[0]?.estado ?? null,
         cultivo: lote.cultivo.nombre,
         area: areaStr,
         estado: lote.estado === "ABIERTO" ? "ACTIVO" : "INACTIVO",
@@ -201,7 +217,11 @@ export const lotesService = {
   },
 
   // 2. DETALLE DE LOTE CON HISTORIAL Y COSTOS
-  async getDetalleLoteFull(loteId: string, usuario: { id: string; rol: string }): Promise<LoteDetalleFullDTO> {
+  async getDetalleLoteFull(
+    loteId: string,
+    usuario: { id: string; rol: string },
+    cicloLoteId?: string,
+  ): Promise<LoteDetalleFullDTO> {
     // ... (El resto de funciones se mantienen igual, solo actualiza los tipos si TypeScript se queja)
     
     if (usuario.rol === "SOLICITANTE") {
@@ -216,18 +236,36 @@ export const lotesService = {
       include: {
         finca: true,
         cultivo: true,
-        encargados: { include: { usuario: true } }
+        encargados: { include: { usuario: true } },
+        ciclo_lote: {
+          where: { estado: "ABIERTO" },
+          select: { id: true, codigo: true, estado: true },
+        },
       }
     });
 
     if (!lote) throw new Error("Lote no encontrado");
 
         // Historial de movimientos del lote (SALIDA, AJUSTE y DEVOLUCION aprobados).
+    if (cicloLoteId) {
+      const ciclo = await prisma.ciclo_lote.findFirst({
+        where: { id: cicloLoteId, loteid: loteId },
+        select: { id: true },
+      });
+      if (!ciclo) throw new Error("Ciclo no encontrado para este lote");
+    }
+
     const movimientos = await prisma.documento_item.findMany({
-      where: { loteid: loteId, ...WHERE_GASTO_LOTE },
+      where: {
+        loteid: loteId,
+        ...(cicloLoteId ? { ciclo_loteid: cicloLoteId } : {}),
+        ...WHERE_GASTO_LOTE,
+      },
       include: {
         documento: true,
         producto: { include: { unidad: true } },
+        ciclo_lote: { select: { id: true, codigo: true, estado: true } },
+        lote: { select: { activo: true } },
       },
       orderBy: { documento: { fecha: "desc" } },
     });
@@ -261,6 +299,10 @@ export const lotesService = {
         cantidad: cantidad,
         unidad: item.producto.unidad.abreviatura,
         costoEstimado: costoAplicacion,
+        cicloLoteId: item.ciclo_lote?.id ?? null,
+        cicloCodigo: item.ciclo_lote?.codigo ?? null,
+        cicloEstado: item.ciclo_lote?.estado ?? null,
+        activo: item.lote?.activo ?? null,
       };
     });
 
@@ -271,6 +313,10 @@ export const lotesService = {
       info: {
         id: lote.id,
         codigo: lote.codigo,
+        activo: lote.activo,
+        cicloLoteId: lote.ciclo_lote[0]?.id ?? null,
+        cicloCodigo: lote.ciclo_lote[0]?.codigo ?? null,
+        cicloEstado: lote.ciclo_lote[0]?.estado ?? null,
         finca: lote.finca.nombre,
         cultivo: lote.cultivo.nombre,
         area: areaStr,

@@ -6,6 +6,7 @@ import {
   CrearCosechaInput,
 } from "./cosechasService";
 import { parsearFechaNegocioOpcional } from "../../core/tiempo";
+import { CicloLoteError } from "../../core/ciclosLote";
 
 const router = Router();
 
@@ -25,6 +26,7 @@ router.post("/", authenticateToken, soloCosechas, async (req: AuthRequest, res: 
   try {
     const {
       loteId,
+      cicloLoteId,
       fecha,
       libras_campo,
       libras_rechazo,
@@ -38,6 +40,9 @@ router.post("/", authenticateToken, soloCosechas, async (req: AuthRequest, res: 
     if (
       typeof loteId !== "string" ||
       !loteId ||
+      (cicloLoteId !== undefined &&
+        cicloLoteId !== null &&
+        typeof cicloLoteId !== "string") ||
       !fecha ||
       !esNumeroValido(libras_campo)
     ) {
@@ -83,6 +88,7 @@ router.post("/", authenticateToken, soloCosechas, async (req: AuthRequest, res: 
 
     const data: CrearCosechaInput = {
       loteId,
+      cicloLoteId,
       fecha: fechaCosecha,
       libras_campo,
       libras_rechazo,
@@ -97,6 +103,12 @@ router.post("/", authenticateToken, soloCosechas, async (req: AuthRequest, res: 
     return res.status(201).json({ ok: true, cosecha });
   } catch (error) {
     console.error("Error creando cosecha:", error);
+    if (error instanceof CicloLoteError) {
+      return res.status(error.statusCode).json({
+        message: error.message,
+        codigo: error.codigo,
+      });
+    }
     return res.status(500).json({ message: "Error al crear la cosecha." });
   }
 });

@@ -21,6 +21,7 @@ async function getSolicitantesConLotes() {
             select: {
               id: true,
               codigo: true,
+              activo: true,
               finca: { select: { nombre: true } } // Para saber de qué finca es
             }
           }

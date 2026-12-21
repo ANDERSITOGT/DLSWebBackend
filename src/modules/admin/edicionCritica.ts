@@ -1,5 +1,6 @@
 import { Router, Response } from "express";
 import { authenticateToken, AuthRequest } from "../../core/middlewares/auth";
+import { CicloLoteError } from "../../core/ciclosLote";
 import { edicionCriticaService } from "./edicionCriticaService";
 import prisma from "../../core/prisma";
 import bcrypt from "bcrypt";
@@ -89,6 +90,12 @@ router.patch("/documentos/:id", authenticateToken, requireAdmin, async (req: Aut
     res.json({ message: "Edición aplicada y auditada correctamente", documento: resultado });
   } catch (error: any) {
     console.error(error);
+    if (error instanceof CicloLoteError) {
+      return res.status(error.statusCode).json({
+        message: error.message,
+        codigo: error.codigo,
+      });
+    }
     res.status(500).json({ message: error.message || "Error al aplicar la edición crítica" });
   }
 });

@@ -206,6 +206,7 @@ model lote {
   fincaid            String
   cultivoid          String
   codigo             String
+  activo             Boolean          @default(true)
   areamanzanas       Decimal?         @db.Decimal(10, 4)
   areametroslineales Decimal?         @db.Decimal(12, 2)
   areahectareas      Decimal?         @db.Decimal(10, 4)

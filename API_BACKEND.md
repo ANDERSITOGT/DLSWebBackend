@@ -209,7 +209,7 @@ Todas las rutas exigen token 🔒 (incluido `/export`, que **ya no es pública**
 |---|---|---|---|---|---|
 | GET | `/` | 🔒 | `estado`, `tipo`, `bodegaId`, `q`, `page` (def. `1`), `limit` (def. `15`, **máx 100**) | Lista **paginada** y filtrada. | **envuelto** `{ ok: true, solicitudes: [...], meta }` |
 | GET | `/:id` | 🔒 | – | Detalle completo (con `aprobador`, `costounit`, `subtotal`, `montoTotal`, `historial`). | objeto `SolicitudDetalleDTO` |
-| POST | `/` | 🔒 | `{ tipo, solicitanteId?, bodegaid?, fecha?, productos\|items: [{ productoId, unidadId?, cantidad, loteId?, notas? }] }` | Crea solicitud (DESPACHO o DEVOLUCION). | `{ ok: true, solicitud }` (201) |
+| POST | `/` | 🔒 | `{ tipo, solicitanteId?, bodegaid?, fecha?, productos\|items: [{ productoId, unidadId?, cantidad, loteId?, cicloLoteId?, notas? }] }` | Crea solicitud (DESPACHO o DEVOLUCION); asigna el ciclo abierto si se omite `cicloLoteId`. | `{ ok: true, solicitud }` (201) |
 | PATCH | `/:id/estado` | 🔒 ADMIN/BODEGUERO | `{ estado, motivo? }` | Aprueba/rechaza (máquina de estados estricta). | detalle |
 | POST | `/:id/entregar` | 🔒 ADMIN/BODEGUERO | – | Genera documento SALIDA/DEVOLUCION, mueve inventario y marca ENTREGADA. | `{ solicitud, documentoId, codigoDoc }` |
 | GET | `/:id/export` | 🔒 | – | PDF del detalle de la solicitud. | `application/pdf` |
@@ -279,6 +279,10 @@ Respuesta:
     unidad: string,            // abreviatura
     unidadNombre: string,
     loteId: string | null,
+    cicloLoteId: string | null,
+    cicloCodigo: string | null,
+    cicloEstado: "ABIERTO" | "CERRADO" | null,
+    activo: boolean | null,
     loteCodigo: string,
     cultivo: string,
     notas: string | null,
@@ -337,9 +341,11 @@ Respuesta:
 
 Notas del POST:
 - Acepta tanto `productos` como `items` (mismo array).
-- Acepta `productoId`/`productoid`, `unidadId`/`unidadid`, `loteId`/`loteid` (camelCase o minúsculas).
+- Acepta `productoId`/`productoid`, `unidadId`/`unidadid`, `loteId`/`loteid` y `cicloLoteId`/`ciclo_loteid` (camelCase o minúsculas).
 - Acepta `solicitudOrigenId`/`solicitud_origen_id`.
 - Si falta `unidadId`, se toma la unidad del producto.
+- Un ítem con lote y sin ciclo requiere un ciclo `ABIERTO`; si se envía un ciclo, se valida que pertenezca al lote. Las devoluciones con origen heredan el ciclo original.
+- Sin ciclo abierto → **409** `LOTE_SIN_CICLO_ABIERTO`; ciclo de otro lote → **409** `CICLO_NO_PERTENECE_A_LOTE`.
 - `SOLICITANTE` con `loteId` sin asignación → **400** `"SEGURIDAD: No tienes permiso asignado para el lote ..."`.
 - En DESPACHO se valida stock disponible → **400** `"Stock insuficiente para ..."`.
 - No se puede duplicar una devolución activa para la misma solicitud origen → **409** `DEVOLUCION_DUPLICADA`.
@@ -352,7 +358,7 @@ Notas del POST:
 |---|---|---|---|---|---|
 | POST | `/escanear` | 🔒 ADMIN/BODEGUERO | `multipart/form-data` (ver §4.1) | OCR de factura (tesseract.js `spa+eng`). | `200 { ok, escaneo }` |
 | POST | `/ingreso` | 🔒 **ADMIN / BODEGUERO** | ver §4.2 | Ingreso de mercadería (recalcula `producto.precioref` por **CPP**). | `201 { ok, documento, message }` |
-| POST | `/ajuste` | 🔒 ADMIN/BODEGUERO | `{ productoId, cantidad, tipo?, bodegaId?, loteId?, notas? }` | Ajuste **bidireccional**: `SALIDA`/`FALTANTE` resta (cantidad negativa) y `ENTRADA`/`SOBRANTE` suma. Congela `precioref`/`costounit` del producto. | `{ ok, documento }` |
+| POST | `/ajuste` | 🔒 ADMIN/BODEGUERO | `{ productoId, cantidad, tipo?, bodegaId?, loteId?, cicloLoteId?, notas? }` | Ajuste **bidireccional**: `SALIDA`/`FALTANTE` resta (cantidad negativa) y `ENTRADA`/`SOBRANTE` suma. Congela `precioref`/`costounit` del producto. | `{ ok, documento }` |
 | POST | `/devolucion-proveedor` | 🔒 ADMIN/BODEGUERO | `{ proveedorId, bodegaId, items: [{ productoId, cantidad, notas? }], notas }` | Devolución a proveedor (congela `precioref`/`costounit`). | `{ ok, documento }` |
 | GET | `/` | 🔒 | `page`, `limit`, `tipo`, `estado`, `proveedorId`, `solicitanteId`, `bodegaId`, `q`, `fechaInicio`, `fechaFin` | Lista **paginada** de movimientos/documentos. | **envuelto** `{ data: [...], meta: { total, page, limit, totalPages } }` |
 | GET | `/export` | 🔒 | los mismos filtros que `/` | Exporta el listado (máx. 500 filas). | PDF |
@@ -397,6 +403,10 @@ productos: [{
   unidadId: string,
   loteCodigo: string | null,
   loteId: string | null,
+  cicloLoteId: string | null,
+  cicloCodigo: string | null,
+  cicloEstado: "ABIERTO" | "CERRADO" | null,
+  activo: boolean | null,
   fincaNombre: string | null,
   notas: string | null,
   costounit: number | null,  // null si el rol no ve costos o la línea no tiene costo
@@ -577,7 +587,8 @@ directo a `/ingreso`. Debe:
     productoId: string,          // UUID existente
     cantidad: number,            // > 0  (acepta "1,5" con coma decimal)
     costo?: number | null,       // >= 0. Vacío/null => se guarda 0
-    loteId?: string | null       // UUID existente si se envía
+    loteId?: string | null,      // UUID existente si se envía
+    cicloLoteId?: string | null  // ciclo del lote; si se omite se asigna el ciclo abierto
   }]
 }
 ```
@@ -644,6 +655,10 @@ Si llegan `proveedorId` **y** `factura` (no vacía):
       costoUnitario: number,
       unidad: string,                // id de la unidad (compatibilidad: antes también era el id)
       loteId: string | null,
+      cicloLoteId: string | null,
+      cicloCodigo: string | null,
+      cicloEstado: "ABIERTO" | "CERRADO" | null,
+      activo: boolean | null,
       preciorefActualizado: number   // producto.precioref (CPP) tras este ingreso, 2 decimales
     }]
   }
@@ -693,8 +708,8 @@ Si llegan `proveedorId` **y** `factura` (no vacía):
 | POST | `/` | ADMIN/BODEGUERO/VISOR/COSECHA | `{ nombre, ubicacion }` | Crea finca. | finca |
 | GET | `/:id/lotes` | (autenticado) | – | Lotes de una finca (incluye `cultivo` con `variedad`). | **array plano** |
 | POST | `/:id/lotes` | ADMIN/BODEGUERO/VISOR/COSECHA | `{ codigo, cultivoid, areamanzanas, areametroslineales, areahectareas, estado }` | Crea lote. | lote |
-| PATCH | `/lotes/:loteId` | ADMIN/BODEGUERO/VISOR/COSECHA | `areametroslineales` (recalcula áreas), `estado`, `descripcion`, `fechasiembra`, `fechacierre` | Edita lote. | lote |
-| GET | `/fincas-lotes` | (autenticado) | – | Fincas con lotes **ABIERTOS** (filtrado: `SOLICITANTE` solo sus lotes asignados). Solo fincas con ≥1 lote. | **array plano** |
+| PATCH | `/lotes/:loteId` | ADMIN/BODEGUERO/VISOR/COSECHA | `areametroslineales` (recalcula áreas), `estado`, `descripcion`, `fechasiembra`, `fechacierre`, `activo` (solo ADMIN) | Edita lote; desactivar con ciclo abierto devuelve **409** `LOTE_CON_CICLO_ABIERTO`. | lote |
+| GET | `/fincas-lotes` | (autenticado) | – | Fincas con lotes físicos activos y ciclos **ABIERTOS** (filtrado: `SOLICITANTE` solo sus lotes asignados). Solo fincas con ≥1 lote. | **array plano** |
 
 ---
 
@@ -704,8 +719,14 @@ Si llegan `proveedorId` **y** `factura` (no vacía):
 |---|---|---|---|
 | GET | `/` | Lista historial/dashboard de lotes (según usuario y rol). | objeto del servicio |
 | GET | `/catalogo` | Catálogo de lotes (filtrado según usuario/rol). | **array plano** |
-| GET | `/:id` | Historial/consumos de un lote. | detalle (403 permisos / 404 no encontrado) |
+| GET | `/:id` | Historial/consumos de un lote; acepta filtro opcional `?cicloLoteId=<uuid>`. | detalle (403 permisos / 404 no encontrado) |
 | GET | `/:id/export` | Exporta historial del lote. | PDF |
+| GET | `/:loteId/ciclos` | Ciclos del lote, orden cronológico descendente; filtro opcional `?estado=ABIERTO\|CERRADO`. | **array plano** |
+| GET | `/:loteId/ciclo-activo` | Ciclo `ABIERTO` del lote, o `null` si no existe. | ciclo o `null` |
+| POST | `/:loteId/ciclos` | ADMIN/BODEGUERO | `{ cultivoId, codigo, areamanzanas?, areametroslineales?, areahectareas?, fechasiembra?, observaciones? }` | Abre un ciclo para un lote activo; sincroniza los campos legacy del lote. | ciclo (201) |
+| PATCH | `/:loteId/ciclos/:id/cerrar` | ADMIN/BODEGUERO | `{ fechacierre? }` | Cierra el ciclo y sincroniza los campos legacy del lote. | ciclo |
+
+Los ciclos exponen además los aliases `cicloLoteId`, `cicloCodigo`, `cicloEstado` y `activo`. Solo puede existir un ciclo `ABIERTO` por lote; intentar abrir otro devuelve **409** `CICLO_ABIERTO_EXISTENTE`. Cerrar un ciclo ya cerrado devuelve **409** `CICLO_YA_CERRADO`.
 
 ---
 
@@ -716,7 +737,7 @@ Si llegan `proveedorId` **y** `factura` (no vacía):
 
 | Método | Ruta | Rol extra | Body | Descripción | Respuesta |
 |---|---|---|---|---|---|
-| POST | `/` | ADMIN/COSECHA | `{ loteId, fecha, libras_campo, libras_rechazo?, libras_vendidas?, observaciones?, empacadoraId?, numero_boleta?, boletas?: [{ empacadoraId, libras, numero_boleta? }] }` | Registra cosecha (`loteId`, `fecha`, `libras_campo` obligatorios). | `{ ok: true, cosecha }` (201) |
+| POST | `/` | ADMIN/COSECHA | `{ loteId, cicloLoteId?, fecha, libras_campo, libras_rechazo?, libras_vendidas?, observaciones?, empacadoraId?, numero_boleta?, boletas?: [{ empacadoraId, libras, numero_boleta? }] }` | Registra cosecha; sin `cicloLoteId` usa el ciclo abierto del lote. | `{ ok: true, cosecha }` (201) |
 | GET | `/` | ADMIN/COSECHA | – | Lista cosechas. | **envuelto** `{ ok: true, cosechas: [...] }` |
 | GET | `/empacadoras` | ADMIN/COSECHA | – | Catálogo de empacadoras activas. | **array plano** `[{ id, nombre }]` |
 | GET | `/cultivos` | (autenticado) | – | Cultivos. | **array plano** `[{ id, nombre, variedad }]` |

@@ -1,5 +1,6 @@
 import prisma from "../../core/prisma";
 import { parsearFechaNegocio } from "../../core/tiempo";
+import { resolverCicloLote } from "../../core/ciclosLote";
 
 export type BoletaCosechaInput = {
   empacadoraId: string;
@@ -10,6 +11,7 @@ export type BoletaCosechaInput = {
 
 export type CrearCosechaInput = {
   loteId: string;
+  cicloLoteId?: string | null;
   fecha: string | Date;
   libras_campo: number;
   libras_rechazo?: number | null;
@@ -39,9 +41,16 @@ export const cosechasService = {
     const boletas = obtenerBoletas(data);
 
     return prisma.$transaction(async (tx) => {
-            return tx.cosecha.create({
+      const ciclo = await resolverCicloLote(tx, {
+        loteId: data.loteId,
+        cicloLoteId: data.cicloLoteId,
+        exigirAbierto: !data.cicloLoteId,
+      });
+
+      const cosecha = await tx.cosecha.create({
         data: {
           loteid: data.loteId,
+          ciclo_loteid: ciclo?.id ?? null,
           // Fecha pura de calendario: se fija a mediodía GT para que el
           // dashboard de cosechas la agrupe en el día correcto.
           fecha: parsearFechaNegocio(data.fecha, false),
@@ -62,16 +71,26 @@ export const cosechasService = {
             : undefined,
         },
         include: {
+          lote: { select: { id: true, codigo: true, activo: true } },
+          ciclo_lote: { select: { id: true, codigo: true, estado: true } },
           boleta_cosecha: {
             include: { empacadora: true },
           },
         },
       });
+
+      return {
+        ...cosecha,
+        cicloLoteId: cosecha.ciclo_lote?.id ?? null,
+        cicloCodigo: cosecha.ciclo_lote?.codigo ?? null,
+        cicloEstado: cosecha.ciclo_lote?.estado ?? null,
+        activo: cosecha.lote.activo,
+      };
     });
   },
 
   async getListadoCosechas() {
-    return prisma.cosecha.findMany({
+    const cosechas = await prisma.cosecha.findMany({
       orderBy: { fecha: "desc" },
       include: {
         lote: {
@@ -80,10 +99,19 @@ export const cosechasService = {
             cultivo: true,
           },
         },
+        ciclo_lote: { select: { id: true, codigo: true, estado: true } },
         boleta_cosecha: {
           include: { empacadora: true },
         },
       },
     });
+
+    return cosechas.map((cosecha) => ({
+      ...cosecha,
+      cicloLoteId: cosecha.ciclo_lote?.id ?? null,
+      cicloCodigo: cosecha.ciclo_lote?.codigo ?? null,
+      cicloEstado: cosecha.ciclo_lote?.estado ?? null,
+      activo: cosecha.lote.activo,
+    }));
   },
 };

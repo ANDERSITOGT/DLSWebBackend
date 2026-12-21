@@ -23,6 +23,7 @@ import {
   stockFisicoPorProducto,
 } from "../../core/valuacion";
 import { anioActualGT, formatearFechaHoraGT, parsearFechaNegocio, parsearFechaNegocioOpcional } from "../../core/tiempo";
+import { resolverCicloLote } from "../../core/ciclosLote";
 
 // ===================================================
 // ERRORES DE DOMINIO
@@ -63,6 +64,7 @@ type CrearSolicitudProductoDTO = {
   unidadid: string;
   cantidad: number;
   loteid?: string | null;
+  ciclo_loteid?: string | null;
   notas?: string;
 };
 
@@ -115,6 +117,10 @@ export type SolicitudProductoDTO = {
   unidad: string;
   unidadNombre: string;
   loteId: string | null;
+  cicloLoteId: string | null;
+  cicloCodigo: string | null;
+  cicloEstado: "ABIERTO" | "CERRADO" | null;
+  activo: boolean | null;
   loteCodigo: string;
   cultivo: string;
   notas: string | null;
@@ -525,6 +531,7 @@ async function getDetalleSolicitud(
           producto: true,
           unidad: true,
           lote: { include: { cultivo: true } },
+          ciclo_lote: { select: { id: true, codigo: true, estado: true } },
         },
       },
       documento: true,
@@ -583,6 +590,10 @@ async function getDetalleSolicitud(
       unidad: d.unidad?.abreviatura ?? "",
       unidadNombre: d.unidad?.nombre ?? "",
       loteId: d.loteid ?? null,
+      cicloLoteId: d.ciclo_lote?.id ?? null,
+      cicloCodigo: d.ciclo_lote?.codigo ?? null,
+      cicloEstado: d.ciclo_lote?.estado ?? null,
+      activo: d.lote?.activo ?? null,
       loteCodigo: d.lote?.codigo ?? "Sin Lote",
       cultivo: d.lote?.cultivo?.nombre || "General",
       notas: d.notas ?? null,
@@ -699,8 +710,101 @@ async function crearSolicitud(
       }
     }
 
+    const esDevolucionConOrigen =
+      tipo === TIPO_SOLICITUD_DEVOLUCION && !!solicitudOrigenId;
+    const ciclosOrigen = new Map<string, Set<string | null>>();
+    if (esDevolucionConOrigen && solicitudOrigenId) {
+      const origen = await tx.solicitud.findUnique({
+        where: { id: solicitudOrigenId },
+        select: {
+          solicitud_item: {
+            select: { productoid: true, loteid: true, ciclo_loteid: true },
+          },
+          documento: {
+            select: {
+              documento_item: {
+                select: { productoid: true, loteid: true, ciclo_loteid: true },
+              },
+            },
+          },
+        },
+      });
+      if (!origen) {
+        throw new SolicitudError(
+          `La solicitud de origen ${solicitudOrigenId} no existe.`,
+          404,
+          "SOLICITUD_ORIGEN_NO_ENCONTRADA",
+        );
+      }
+
+      const agregarCicloOrigen = (
+        productoId: string,
+        loteId: string | null,
+        cicloLoteId: string | null,
+      ) => {
+        const key = JSON.stringify([productoId, loteId]);
+        const existentes = ciclosOrigen.get(key) ?? new Set<string | null>();
+        existentes.add(cicloLoteId);
+        ciclosOrigen.set(key, existentes);
+      };
+
+      for (const item of origen.solicitud_item) {
+        agregarCicloOrigen(item.productoid, item.loteid, item.ciclo_loteid);
+      }
+      for (const item of origen.documento?.documento_item ?? []) {
+        agregarCicloOrigen(item.productoid, item.loteid, item.ciclo_loteid);
+      }
+    }
+
+    const ciclosPorItem = new Map<CrearSolicitudProductoDTO, string | null>();
+
     // B. VALIDAR ITEMS (Seguridad Lote + Stock)
     for (const item of productos) {
+      let cicloLoteId = item.ciclo_loteid ?? null;
+      if (cicloLoteId) {
+        await resolverCicloLote(tx, {
+          loteId: item.loteid,
+          cicloLoteId,
+          exigirAbierto: false,
+        });
+      }
+      if (esDevolucionConOrigen) {
+        const ciclosItemOrigen = ciclosOrigen.get(
+          JSON.stringify([item.productoid, item.loteid ?? null]),
+        );
+        if (!ciclosItemOrigen) {
+          throw new SolicitudError(
+            `El producto ${item.productoid} y lote indicado no existen en la solicitud de origen.`,
+            409,
+            "ITEM_NO_PERTENECE_ORIGEN",
+          );
+        }
+        if (ciclosItemOrigen.size > 1) {
+          throw new SolicitudError(
+            `No se puede determinar un ciclo único para el producto ${item.productoid} del origen.`,
+            409,
+            "CICLO_ORIGEN_AMBIGUO",
+          );
+        }
+        const [cicloOrigen] = ciclosItemOrigen;
+        if (item.ciclo_loteid && item.ciclo_loteid !== cicloOrigen) {
+          throw new SolicitudError(
+            "La devolución debe conservar el ciclo del movimiento de origen.",
+            409,
+            "CICLO_ORIGEN_NO_COINCIDE",
+          );
+        }
+        cicloLoteId = cicloOrigen ?? null;
+      }
+
+      const cicloResuelto = await resolverCicloLote(tx, {
+        loteId: item.loteid,
+        cicloLoteId,
+        exigirAbierto:
+          !!item.loteid && !cicloLoteId && !esDevolucionConOrigen,
+      });
+      ciclosPorItem.set(item, cicloResuelto?.id ?? null);
+
       // SEGURIDAD: ¿Tiene permiso en este lote?
       if (item.loteid && usuarioActual.rol === "SOLICITANTE") {
         const permiso = await tx.lote_encargado.findFirst({
@@ -839,6 +943,7 @@ async function crearSolicitud(
             unidadid: p.unidadid,
                         cantidad: p.cantidad,
             loteid: p.loteid ?? null,
+                        ciclo_loteid: ciclosPorItem.get(p) ?? null,
             notas: p.notas,
           })),
         },
@@ -860,6 +965,7 @@ async function crearSolicitud(
           unidadId: p.unidadid,
           cantidad: p.cantidad,
           loteId: p.loteid ?? null,
+          cicloLoteId: ciclosPorItem.get(p) ?? null,
         })),
       },
     });
@@ -1212,6 +1318,14 @@ async function entregarSolicitud(
 
       for (const item of solicitud.solicitud_item) {
         const unidadid = item.producto?.unidadid ?? item.unidadid;
+        const conservaCicloOrigen =
+          !esDespacho && !!solicitud.solicitud_origen_id;
+        const cicloLote = await resolverCicloLote(tx, {
+          loteId: item.loteid,
+          cicloLoteId: item.ciclo_loteid,
+          exigirAbierto:
+            !!item.loteid && !item.ciclo_loteid && !conservaCicloOrigen,
+        });
 
         let costo: number | null = null;
         let origen = "SIN_COSTO";
@@ -1260,6 +1374,7 @@ async function entregarSolicitud(
             productoid: item.productoid,
             unidadid,
             loteid: item.loteid,
+            ciclo_loteid: cicloLote?.id ?? null,
             cantidad: item.cantidad,
             costounit: costo === null ? null : new Prisma.Decimal(costo),
             precioref: precioref === null ? null : new Prisma.Decimal(precioref),
