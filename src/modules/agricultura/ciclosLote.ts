@@ -3,7 +3,10 @@ import { Response, Router } from "express";
 import prisma from "../../core/prisma";
 import { authenticateToken, AuthRequest } from "../../core/middlewares/auth";
 import { requireRole } from "../../core/middlewares/roles";
-import { CicloLoteError } from "../../core/ciclosLote";
+import {
+  calcularFechaEstimadaCosecha,
+  CicloLoteError,
+} from "../../core/ciclosLote";
 import {
   parsearFechaNegocio,
   parsearFechaNegocioOpcional,
@@ -69,7 +72,16 @@ function leerFecha(value: unknown, campo: string): Date | null {
   return parsearFechaNegocio(fechaValidada, false);
 }
 
-function cicloConAliases<T extends { id: string; codigo: string; estado: string }>(
+function cicloConAliases<
+  T extends {
+    id: string;
+    codigo: string;
+    estado: string;
+    dias_atraso: number;
+    lbs_mz_estimado: Prisma.Decimal | null;
+    fecha_estimada_cosecha: Date | null;
+  },
+>(
   ciclo: T,
   activo: boolean,
 ) {
@@ -78,8 +90,34 @@ function cicloConAliases<T extends { id: string; codigo: string; estado: string 
     cicloLoteId: ciclo.id,
     cicloCodigo: ciclo.codigo,
     cicloEstado: ciclo.estado,
+    diasAtraso: ciclo.dias_atraso,
+    lbsMzEstimado: ciclo.lbs_mz_estimado?.toNumber() ?? null,
+    fechaEstimadaCosecha: ciclo.fecha_estimada_cosecha,
     activo,
   };
+}
+
+function tieneCampo(body: Record<string, unknown>, camel: string, snake: string): boolean {
+  return Object.prototype.hasOwnProperty.call(body, camel) ||
+    Object.prototype.hasOwnProperty.call(body, snake);
+}
+
+function valorCampo(body: Record<string, unknown>, camel: string, snake: string): unknown {
+  if (Object.prototype.hasOwnProperty.call(body, camel)) return body[camel];
+  return body[snake];
+}
+
+function leerDiasAtraso(value: unknown): number {
+  if (value === undefined || value === null || value === "") return 0;
+  const dias = Number(value);
+  if (!Number.isInteger(dias) || dias < 0) {
+    throw new CicloLoteError(
+      "diasAtraso debe ser un entero no negativo.",
+      400,
+      "CAMPO_INVALIDO",
+    );
+  }
+  return dias;
 }
 
 async function verificarLote(loteId: string) {
@@ -175,6 +213,20 @@ router.post(
         req.body?.areahectareas ?? req.body?.areaHectareas,
         "areahectareas",
       );
+      const diasAtraso = leerDiasAtraso(req.body?.diasAtraso ?? req.body?.dias_atraso);
+      const lbsMzEstimado = leerArea(
+        req.body?.lbsMzEstimado ?? req.body?.lbs_mz_estimado,
+        "lbsMzEstimado",
+      );
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const fechaEstimadaExplicita = tieneCampo(
+        body,
+        "fechaEstimadaCosecha",
+        "fecha_estimada_cosecha",
+      );
+      const fechaEstimadaInput = fechaEstimadaExplicita
+        ? leerFecha(valorCampo(body, "fechaEstimadaCosecha", "fecha_estimada_cosecha"), "fechaEstimadaCosecha")
+        : undefined;
       const observaciones =
         typeof req.body?.observaciones === "string" && req.body.observaciones.trim()
           ? req.body.observaciones.trim()
@@ -202,7 +254,7 @@ router.post(
           }
           const cultivo = await tx.cultivo.findUnique({
             where: { id: cultivoid.trim() },
-            select: { id: true },
+            select: { id: true, dias_a_cosecha: true },
           });
           if (!cultivo) {
             throw new CicloLoteError(
@@ -221,6 +273,15 @@ router.post(
               areametroslineales,
               areahectareas,
               fechasiembra,
+              dias_atraso: diasAtraso,
+              lbs_mz_estimado: lbsMzEstimado,
+              fecha_estimada_cosecha: fechaEstimadaExplicita
+                ? fechaEstimadaInput
+                : calcularFechaEstimadaCosecha(
+                    fechasiembra,
+                    cultivo.dias_a_cosecha,
+                    diasAtraso,
+                  ),
               fechacierre: null,
               estado: "ABIERTO",
               observaciones,
@@ -251,6 +312,136 @@ router.post(
       return res.status(201).json(cicloConAliases(ciclo, true));
     } catch (error) {
       responderError(res, error, "POST /api/lotes/:loteId/ciclos");
+    }
+  },
+);
+
+router.patch(
+  "/:loteId/ciclos/:id",
+  authenticateToken,
+  requireRole("ADMIN", "BODEGUERO"),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { loteId, id } = req.params;
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const hasDiasAtraso = tieneCampo(body, "diasAtraso", "dias_atraso");
+      const hasLbsMzEstimado = tieneCampo(body, "lbsMzEstimado", "lbs_mz_estimado");
+      const hasFechaEstimada = tieneCampo(body, "fechaEstimadaCosecha", "fecha_estimada_cosecha");
+      const hasFechasiembra = tieneCampo(body, "fechasiembra", "fechaSiembra");
+      const hasAreaManzanas = tieneCampo(body, "areamanzanas", "areaManzanas");
+      const hasAreaMetros = tieneCampo(body, "areametroslineales", "areaMetrosLineales");
+      const hasAreaHectareas = tieneCampo(body, "areahectareas", "areaHectareas");
+      const hasObservaciones = Object.prototype.hasOwnProperty.call(body, "observaciones");
+
+      if (
+        !hasDiasAtraso &&
+        !hasLbsMzEstimado &&
+        !hasFechaEstimada &&
+        !hasFechasiembra &&
+        !hasAreaManzanas &&
+        !hasAreaMetros &&
+        !hasAreaHectareas &&
+        !hasObservaciones
+      ) {
+        throw new CicloLoteError(
+          "Envía al menos un campo editable.",
+          400,
+          "CAMPOS_REQUERIDOS",
+        );
+      }
+
+      const diasAtraso = hasDiasAtraso
+        ? leerDiasAtraso(valorCampo(body, "diasAtraso", "dias_atraso"))
+        : undefined;
+      const lbsMzEstimado = hasLbsMzEstimado
+        ? leerArea(valorCampo(body, "lbsMzEstimado", "lbs_mz_estimado"), "lbsMzEstimado")
+        : undefined;
+      const fechaEstimada = hasFechaEstimada
+        ? leerFecha(valorCampo(body, "fechaEstimadaCosecha", "fecha_estimada_cosecha"), "fechaEstimadaCosecha")
+        : undefined;
+      const fechasiembra = hasFechasiembra
+        ? leerFecha(valorCampo(body, "fechasiembra", "fechaSiembra"), "fechasiembra")
+        : undefined;
+      const areamanzanas = hasAreaManzanas
+        ? leerArea(valorCampo(body, "areamanzanas", "areaManzanas"), "areamanzanas")
+        : undefined;
+      const areametroslineales = hasAreaMetros
+        ? leerArea(valorCampo(body, "areametroslineales", "areaMetrosLineales"), "areametroslineales")
+        : undefined;
+      const areahectareas = hasAreaHectareas
+        ? leerArea(valorCampo(body, "areahectareas", "areaHectareas"), "areahectareas")
+        : undefined;
+      const observacionesValue = body.observaciones;
+      if (hasObservaciones && observacionesValue !== null && typeof observacionesValue !== "string") {
+        throw new CicloLoteError("observaciones debe ser texto o null.", 400, "CAMPO_INVALIDO");
+      }
+      const observaciones = typeof observacionesValue === "string"
+        ? observacionesValue.trim() || null
+        : observacionesValue as null | undefined;
+
+      const actualizado = await prisma.$transaction(
+        async (tx) => {
+          const ciclo = await tx.ciclo_lote.findUnique({
+            where: { id },
+            include: {
+              lote: { select: { id: true, activo: true } },
+              cultivo: { select: { dias_a_cosecha: true } },
+            },
+          });
+          if (!ciclo || ciclo.loteid !== loteId) {
+            throw new CicloLoteError(
+              "El ciclo no pertenece al lote indicado.",
+              404,
+              "CICLO_NO_ENCONTRADO",
+            );
+          }
+
+          const data: Prisma.ciclo_loteUncheckedUpdateInput = {};
+          if (hasDiasAtraso) data.dias_atraso = diasAtraso!;
+          if (hasLbsMzEstimado) data.lbs_mz_estimado = lbsMzEstimado;
+          if (hasFechasiembra) data.fechasiembra = fechasiembra;
+          if (hasAreaManzanas) data.areamanzanas = areamanzanas;
+          if (hasAreaMetros) data.areametroslineales = areametroslineales;
+          if (hasAreaHectareas) data.areahectareas = areahectareas;
+          if (hasObservaciones) data.observaciones = observaciones;
+
+          if (hasFechaEstimada) {
+            data.fecha_estimada_cosecha = fechaEstimada;
+          } else if ((hasFechasiembra || hasDiasAtraso) && ciclo.cultivo.dias_a_cosecha !== null) {
+            data.fecha_estimada_cosecha = calcularFechaEstimadaCosecha(
+              hasFechasiembra ? fechasiembra! : ciclo.fechasiembra,
+              ciclo.cultivo.dias_a_cosecha,
+              hasDiasAtraso ? diasAtraso! : ciclo.dias_atraso,
+            );
+          }
+
+          const resultado = await tx.ciclo_lote.update({
+            where: { id },
+            data,
+            include: {
+              cultivo: { select: { id: true, nombre: true, variedad: true } },
+            },
+          });
+
+          if (ciclo.estado === "ABIERTO") {
+            const loteData: Prisma.loteUncheckedUpdateInput = {};
+            if (hasFechasiembra) loteData.fechasiembra = fechasiembra;
+            if (hasAreaManzanas) loteData.areamanzanas = areamanzanas;
+            if (hasAreaMetros) loteData.areametroslineales = areametroslineales;
+            if (hasAreaHectareas) loteData.areahectareas = areahectareas;
+            if (Object.keys(loteData).length > 0) {
+              await tx.lote.update({ where: { id: loteId }, data: loteData });
+            }
+          }
+
+          return { ciclo: resultado, activo: ciclo.lote.activo };
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      );
+
+      return res.json(cicloConAliases(actualizado.ciclo, actualizado.activo));
+    } catch (error) {
+      responderError(res, error, "PATCH /api/lotes/:loteId/ciclos/:id");
     }
   },
 );

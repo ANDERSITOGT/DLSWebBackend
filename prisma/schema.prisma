@@ -32,15 +32,103 @@ model bodega {
 }
 
 model boleta_cosecha {
-  id            String     @id @default(dbgenerated("gen_random_uuid()"))
-  cosechaid     String
-  empacadoraid  String
-  numero_boleta String?
-  libras        Decimal    @db.Decimal(12, 2)
-  fecha_envio   DateTime   @db.Timestamp(6)
-  createdat     DateTime   @default(now()) @db.Timestamp(6)
-  cosecha       cosecha    @relation(fields: [cosechaid], references: [id], onDelete: Cascade, onUpdate: NoAction)
-  empacadora    empacadora @relation(fields: [empacadoraid], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  id                     String                   @id @default(dbgenerated("gen_random_uuid()"))
+  empacadoraid           String
+  numero_boleta          String?
+  fecha_envio            DateTime                 @db.Timestamp(6)
+  libras                 Decimal                  @db.Decimal(12, 2)
+  createdat              DateTime                 @default(now()) @db.Timestamp(6)
+  numero_envio           String?
+  estado                 estado_boleta            @default(PENDIENTE)
+  codigo_trazabilidad    String?                  @unique
+  libras_rechazo         Decimal?                 @db.Decimal(12, 2)
+  libras_vendidas        Decimal?                 @db.Decimal(12, 2)
+  motivo_rechazo         String?
+  observaciones          String?
+  motivo_anulacion       String?
+  anulado_at             DateTime?                @db.Timestamp(6)
+  creadorid              String
+  updatedat              DateTime                 @default(now()) @updatedAt @db.Timestamp(6)
+  precio_libra           Decimal?                 @db.Decimal(10, 4)
+  monto_total            Decimal?                 @db.Decimal(12, 2)
+  fecha_liquidacion      DateTime?                @db.Timestamp(6)
+  numero_liquidacion     String?
+  comprobante_url        String?
+  empacadora             empacadora               @relation(fields: [empacadoraid], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  creador                usuario                  @relation(fields: [creadorid], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  cosecha                cosecha[]
+  boleta_detalle_calidad boleta_detalle_calidad[]
+  pesaje_campo           pesaje_campo[]
+
+  @@index([empacadoraid, fecha_envio], map: "idx_boleta_cosecha_empacadora_fecha")
+}
+
+model boleta_detalle_calidad {
+  id              String        @id @default(dbgenerated("gen_random_uuid()"))
+  boleta_cosechaid String
+  calidad         String
+  libras          Decimal       @db.Decimal(12, 2)
+  precio_libra    Decimal?      @db.Decimal(10, 4)
+  observaciones   String?
+  createdat       DateTime      @default(now()) @db.Timestamp(6)
+  boleta_cosecha  boleta_cosecha @relation(fields: [boleta_cosechaid], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([boleta_cosechaid], map: "idx_boleta_detalle_calidad_boleta")
+}
+
+model trabajador {
+  id           String         @id @default(dbgenerated("gen_random_uuid()"))
+  codigo       String?        @unique
+  nombre       String
+  activo       Boolean        @default(true)
+  telefono     String?
+  notas        String?
+  createdat    DateTime       @default(now()) @db.Timestamp(6)
+  pesaje_campo pesaje_campo[]
+}
+
+model pesaje_campo {
+  id              String         @id @default(dbgenerated("gen_random_uuid()"))
+  ciclo_loteid    String
+  boleta_cosechaid String?
+  trabajadorid    String?
+  cuadrilla       String?
+  tipo_pesaje     tipo_pesaje
+  fecha           DateTime       @db.Timestamp(6)
+  pesa_1          Decimal?       @db.Decimal(12, 2)
+  pesa_2          Decimal?       @db.Decimal(12, 2)
+  libras          Decimal        @db.Decimal(12, 2)
+  tarifa_libra    Decimal?       @db.Decimal(10, 4)
+  monto_pagar     Decimal?       @db.Decimal(12, 2)
+  observaciones   String?
+  creadorid       String
+  createdat       DateTime       @default(now()) @db.Timestamp(6)
+  ciclo_lote      ciclo_lote     @relation(fields: [ciclo_loteid], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  boleta_cosecha  boleta_cosecha? @relation(fields: [boleta_cosechaid], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  trabajador      trabajador?    @relation(fields: [trabajadorid], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  creador         usuario        @relation(fields: [creadorid], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([ciclo_loteid, fecha], map: "idx_pesaje_campo_ciclo_fecha")
+  @@index([boleta_cosechaid], map: "idx_pesaje_campo_boleta")
+  @@index([trabajadorid], map: "idx_pesaje_campo_trabajador")
+}
+
+model labor_ciclo {
+  id             String     @id @default(dbgenerated("gen_random_uuid()"))
+  ciclo_loteid   String
+  tipo_labor     String
+  fecha          DateTime   @db.Timestamp(6)
+  trabajadores   Int?
+  jornales       Decimal?   @db.Decimal(10, 2)
+  costo_unitario Decimal?   @db.Decimal(12, 4)
+  costo_total    Decimal    @db.Decimal(12, 2)
+  observaciones  String?
+  creadorid      String
+  createdat      DateTime   @default(now()) @db.Timestamp(6)
+  ciclo_lote     ciclo_lote @relation(fields: [ciclo_loteid], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  creador        usuario    @relation(fields: [creadorid], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([ciclo_loteid, fecha], map: "idx_labor_ciclo_ciclo_fecha")
 }
 
 model categoria {
@@ -83,22 +171,23 @@ model consecutivo {
 }
 
 model cosecha {
-  id              String           @id @default(dbgenerated("gen_random_uuid()"))
-  loteid          String
-  ciclo_loteid    String?
-  fecha           DateTime         @db.Timestamp(6)
-  libras_campo    Decimal          @db.Decimal(12, 2)
-  libras_rechazo  Decimal?         @db.Decimal(12, 2)
-  libras_vendidas Decimal?         @db.Decimal(12, 2)
-  observaciones   String?
-  creadorid       String
-  createdat       DateTime         @default(now()) @db.Timestamp(6)
-  lote            lote             @relation(fields: [loteid], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  ciclo_lote      ciclo_lote?      @relation(fields: [ciclo_loteid], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  usuario         usuario          @relation(fields: [creadorid], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  boleta_cosecha  boleta_cosecha[]
+  id               String        @id @default(dbgenerated("gen_random_uuid()"))
+  boleta_cosechaid String
+  ciclo_loteid     String
+  fecha            DateTime      @db.Timestamp(6)
+  libras_campo     Decimal       @db.Decimal(12, 2)
+  libras_rechazo   Decimal?      @db.Decimal(12, 2)
+  libras_vendidas  Decimal?      @db.Decimal(12, 2)
+  observaciones    String?
+  creadorid        String
+  createdat        DateTime      @default(now()) @db.Timestamp(6)
+  precio_libra     Decimal?      @db.Decimal(10, 4)
+  boleta_cosecha   boleta_cosecha @relation(fields: [boleta_cosechaid], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  ciclo_lote       ciclo_lote    @relation(fields: [ciclo_loteid], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  usuario          usuario       @relation(fields: [creadorid], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
-  @@index([ciclo_loteid], map: "idx_cosecha_ciclo_lote")
+  @@index([boleta_cosechaid], map: "idx_cosecha_boleta")
+  @@index([ciclo_loteid, fecha], map: "idx_cosecha_ciclo_fecha")
 }
 
 model ciclo_lote {
@@ -114,23 +203,31 @@ model ciclo_lote {
   estado             estado_lote      @default(ABIERTO)
   observaciones      String?
   createdat          DateTime         @default(now()) @db.Timestamp(6)
+  dias_atraso        Int              @default(0)
+  lbs_mz_estimado    Decimal?         @db.Decimal(12, 2)
+  fecha_estimada_cosecha DateTime?    @db.Timestamp(6)
   cosecha            cosecha[]
   cultivo            cultivo          @relation(fields: [cultivoid], references: [id], onDelete: NoAction, onUpdate: NoAction)
   documento_item     documento_item[]
   lote               lote             @relation(fields: [loteid], references: [id], onDelete: NoAction, onUpdate: NoAction)
   solicitud_item     solicitud_item[]
+  pesaje_campo       pesaje_campo[]
+  labor_ciclo        labor_ciclo[]
 
   @@unique([loteid, codigo])
   @@index([loteid, estado], map: "idx_ciclo_lote_lote_estado")
 }
 
 model cultivo {
-  id        String    @id @default(dbgenerated("gen_random_uuid()"))
-  nombre    String
-  variedad  String?
-  createdat DateTime? @default(now()) @db.Timestamp(6)
-  lote      lote[]
-  ciclo_lote ciclo_lote[]
+  id             String        @id @default(dbgenerated("gen_random_uuid()"))
+  nombre         String
+  variedad       String?
+  createdat      DateTime?     @default(now()) @db.Timestamp(6)
+  dias_a_cosecha Int?
+  tipo_cosecha   tipo_cosecha  @default(PICO_CORTO)
+  curva_semanal  Json?
+  lote           lote[]
+  ciclo_lote     ciclo_lote[]
 
   @@unique([nombre, variedad])
 }
@@ -221,8 +318,6 @@ model lote {
   encargados         lote_encargado[]
   ciclo_lote         ciclo_lote[]
   solicitud_item     solicitud_item[]
-  cosecha            cosecha[]
-
   @@unique([fincaid, codigo])
 }
 
@@ -249,6 +344,7 @@ model producto {
   precioref         Decimal?         @db.Decimal(12, 2)
   dosis_200lt       Decimal?         @db.Decimal(12, 2)
   comentarioDosis   String?
+  dias_carencia     Int?
   createdat         DateTime?        @default(now()) @db.Timestamp(6)
   documento_item    documento_item[]
   categoria         categoria        @relation(fields: [categoriaid], references: [id], onDelete: NoAction, onUpdate: NoAction)
@@ -357,6 +453,9 @@ model usuario {
   documento_documento_solicitanteidTousuario documento[]      @relation("documento_solicitanteidTousuario")
   lotes_asignados                            lote_encargado[]
   cosecha                                    cosecha[]
+  boleta_cosecha                            boleta_cosecha[]
+  pesaje_campo                              pesaje_campo[]
+  labor_ciclo                               labor_ciclo[]
   solicitud_solicitud_aprobadoridTousuario   solicitud[]      @relation("solicitud_aprobadoridTousuario")
   solicitud_solicitud_solicitanteidTousuario solicitud[]      @relation("solicitud_solicitanteidTousuario")
 }
@@ -367,9 +466,26 @@ enum estado_documento {
   ANULADO
 }
 
+enum estado_boleta {
+  PENDIENTE
+  DESGLOSADA
+  LIQUIDADA
+  ANULADA
+}
+
 enum estado_lote {
   ABIERTO
   CERRADO
+}
+
+enum tipo_cosecha {
+  PICO_CORTO
+  CONTINUA
+}
+
+enum tipo_pesaje {
+  INDIVIDUAL
+  CUADRILLA
 }
 
 enum estado_solicitud {

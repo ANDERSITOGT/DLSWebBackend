@@ -723,24 +723,45 @@ Si llegan `proveedorId` **y** `factura` (no vacía):
 | GET | `/:id/export` | Exporta historial del lote. | PDF |
 | GET | `/:loteId/ciclos` | Ciclos del lote, orden cronológico descendente; filtro opcional `?estado=ABIERTO\|CERRADO`. | **array plano** |
 | GET | `/:loteId/ciclo-activo` | Ciclo `ABIERTO` del lote, o `null` si no existe. | ciclo o `null` |
-| POST | `/:loteId/ciclos` | ADMIN/BODEGUERO | `{ cultivoId, codigo, areamanzanas?, areametroslineales?, areahectareas?, fechasiembra?, observaciones? }` | Abre un ciclo para un lote activo; sincroniza los campos legacy del lote. | ciclo (201) |
+| POST | `/:loteId/ciclos` | ADMIN/BODEGUERO | `{ cultivoId, codigo, areamanzanas?, areametroslineales?, areahectareas?, fechasiembra?, diasAtraso?, lbsMzEstimado?, fechaEstimadaCosecha?, observaciones? }` | Abre un ciclo para un lote activo; calcula la fecha estimada desde `cultivo.dias_a_cosecha` cuando no se envía explícitamente y sincroniza los campos legacy del lote. | ciclo (201) |
+| PATCH | `/:loteId/ciclos/:id` | ADMIN/BODEGUERO | `{ diasAtraso?, lbsMzEstimado?, fechaEstimadaCosecha?, areamanzanas?, areametroslineales?, areahectareas?, fechasiembra?, observaciones? }` | Edita proyección y datos del ciclo; recalcula la fecha estimada al cambiar siembra/atraso sin fecha explícita y sincroniza los campos legacy si está `ABIERTO`. | ciclo |
 | PATCH | `/:loteId/ciclos/:id/cerrar` | ADMIN/BODEGUERO | `{ fechacierre? }` | Cierra el ciclo y sincroniza los campos legacy del lote. | ciclo |
 
-Los ciclos exponen además los aliases `cicloLoteId`, `cicloCodigo`, `cicloEstado` y `activo`. Solo puede existir un ciclo `ABIERTO` por lote; intentar abrir otro devuelve **409** `CICLO_ABIERTO_EXISTENTE`. Cerrar un ciclo ya cerrado devuelve **409** `CICLO_YA_CERRADO`.
+Los ciclos exponen además `dias_atraso`, `lbs_mz_estimado`, `fecha_estimada_cosecha` y los aliases `diasAtraso`, `lbsMzEstimado`, `fechaEstimadaCosecha`, `cicloLoteId`, `cicloCodigo`, `cicloEstado` y `activo`. Solo puede existir un ciclo `ABIERTO` por lote; intentar abrir otro devuelve **409** `CICLO_ABIERTO_EXISTENTE`. Cerrar un ciclo ya cerrado devuelve **409** `CICLO_YA_CERRADO`.
+
+---
+
+## Boletas de cosecha – `/api/boletas-cosecha` 🔒
+
+> Todas las rutas usan `authenticateToken` + `soloCosechas`: solo `ADMIN` y `COSECHA` (403 en otro rol). Una boleta es el pilar de entrega y puede existir sin desgloses. `numeroBoleta` se guarda como `UPPER(TRIM(valor))`, o `null` si queda vacío; un número activo repetido en la misma empacadora devuelve **409** `BOLETA_DUPLICADA`.
+
+| Método | Ruta | Body / Query | Descripción | Respuesta |
+|---|---|---|---|---|
+| GET | `/` | `page` (default 1), `limit` (default 20, máx. 100), `estado`, `empacadoraId`, `fechaInicio`, `fechaFin`, `soloPendientes`, `q` | Listado paginado; `q` busca número de boleta, envío o trazabilidad. Cada fila incluye `empacadoraNombre`, `librasAsignadas`, `librasPendientes` y `totalCosechas`. | `{ ok, page, limit, total, totalPages, boletas }` |
+| GET | `/:id` | – | Detalle de cabecera y desgloses con ciclo, lote, finca y cultivo; incluye saldo y total de desgloses. | `{ ok, boleta }` |
+| POST | `/` | `{ empacadoraId, numeroBoleta?, numeroEnvio?, fechaEnvio, libras, librasRechazo?, librasVendidas?, motivoRechazo?, observaciones?, codigoTrazabilidad? }` | Crea cabecera en `PENDIENTE`; acepta camelCase y snake_case. | `{ ok, boleta }` (201) |
+| PATCH | `/:id` | Cualquier campo editable de la cabecera | Edita una boleta no liquidada/anulada. No permite reducir `libras` por debajo de lo ya asignado (**409** `BOLETA_LIBRAS_MENOR_A_ASIGNADO`); recalcula `PENDIENTE`/`DESGLOSADA`. | `{ ok, boleta }` |
+| PATCH | `/:id/anular` | `{ motivoAnulacion }` | Anula solo con motivo y sin cosechas desglosadas; devuelve **409** `BOLETA_CON_COSECHAS` si existen desgloses y **409** `BOLETA_LIQUIDADA` si ya fue liquidada. | `{ ok, boleta }` |
+| POST | `/:id/cosechas` | `{ cicloLoteId, fecha?, librasCampo, librasRechazo?, librasVendidas?, observaciones? }` | Agrega un desglose; fecha omitida usa `fecha_envio`. El total asignado no puede superar el pilar (**409** `BOLETA_SALDO_EXCEDIDO`). | `{ ok, cosecha, boleta, librasAsignadas, librasPendientes, totalCosechas }` (201) |
+| DELETE | `/:id/cosechas/:cosechaId` | – | Elimina un desglose y recalcula saldo/estado. No disponible para boletas `LIQUIDADA` o `ANULADA`. | `{ ok, boleta, librasAsignadas, librasPendientes, totalCosechas }` |
 
 ---
 
 ## Cosechas – `/api/cosechas` 🔒
 
-> `POST /`, `GET /` y `GET /empacadoras` usan además el guard `soloCosechas` → **solo `ADMIN` y `COSECHA`** (403 en otro rol).
-> `GET /cultivos` **no** aplica ese guard: cualquier usuario autenticado.
+> Todas las rutas salvo `GET /cultivos` usan `authenticateToken` + `soloCosechas` → **solo `ADMIN` y `COSECHA`** (403 en otro rol). `GET /cultivos` solo requiere autenticación.
 
 | Método | Ruta | Rol extra | Body | Descripción | Respuesta |
 |---|---|---|---|---|---|
-| POST | `/` | ADMIN/COSECHA | `{ loteId, cicloLoteId?, fecha, libras_campo, libras_rechazo?, libras_vendidas?, observaciones?, empacadoraId?, numero_boleta?, boletas?: [{ empacadoraId, libras, numero_boleta? }] }` | Registra cosecha; sin `cicloLoteId` usa el ciclo abierto del lote. | `{ ok: true, cosecha }` (201) |
-| GET | `/` | ADMIN/COSECHA | – | Lista cosechas. | **envuelto** `{ ok: true, cosechas: [...] }` |
+| POST | `/` | ADMIN/COSECHA | `{ boletaCosechaId, cicloLoteId, fecha?, librasCampo, librasRechazo?, librasVendidas?, observaciones? }` | Registra un desglose y reutiliza las validaciones de saldo/estado de la boleta. | `{ ok: true, cosecha, boleta, librasAsignadas, librasPendientes, totalCosechas }` (201) |
+| GET | `/` | ADMIN/COSECHA | `boletaCosechaId`, `cicloLoteId`, `loteId`, `fincaId`, `cultivoId`, `fechaInicio`, `fechaFin` (todos opcionales) | Lista con boleta y ciclo/lote/finca/cultivo relacionados. | **envuelto** `{ ok: true, cosechas: [...] }` |
+| DELETE | `/:id` | ADMIN/COSECHA | – | Elimina un desglose y recalcula el estado/saldo de su boleta. | `{ ok, boleta, librasAsignadas, librasPendientes, totalCosechas }` |
 | GET | `/empacadoras` | ADMIN/COSECHA | – | Catálogo de empacadoras activas. | **array plano** `[{ id, nombre }]` |
-| GET | `/cultivos` | (autenticado) | – | Cultivos. | **array plano** `[{ id, nombre, variedad }]` |
+| GET | `/cultivos` | (autenticado) | – | Cultivos y parámetros de proyección `dias_a_cosecha`, `tipo_cosecha`, `curva_semanal`. | **array plano** |
+| GET | `/balance` | ADMIN/COSECHA | `fincaId`, `cultivoId`, `estado=ABIERTO\|CERRADO`, `anio`, `semanaInicio`, `semanaFin`, `incluirSinProyeccion` (default `true`) | Balance estimado/real por ciclo y semanas domingo–sábado en `America/Guatemala`; semana 1 contiene el 1 de enero. Incluye filas, semanas y resumen. | `{ ok, filas, semanas, resumen }` |
+| GET | `/balance/export` | ADMIN/COSECHA | Mismos filtros que `/balance` | Exporta los mismos datos como CSV UTF-8 con BOM para Excel. | `balance_cosechas.csv` |
+
+El balance estima fecha desde `fechasiembra + cultivo.dias_a_cosecha + dias_atraso` si el ciclo no tiene fecha estimada persistida. Proyecta ciclos `PICO_CORTO` usando `curva_semanal`; los ciclos `CONTINUA` sin curva no reciben reparto inventado.
 
 ---
 
