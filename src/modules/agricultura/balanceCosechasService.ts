@@ -1,6 +1,7 @@
 import { Prisma } from "@prisma/client";
 import prisma from "../../core/prisma";
 import { claveDiaGT, anioActualGT } from "../../core/tiempo";
+import { serializarCsv } from "../../core/csv";
 import {
   SemanaCosecha,
   semanasCosechaDelAnio,
@@ -8,11 +9,35 @@ import {
   sumarDiasCalendarioGT,
 } from "../../core/semanasCosecha";
 import { CosechasError } from "./cosechasErrors";
+import {
+  leerPaginacionCosechas,
+  leerOrdenCosechas,
+  leerTextoCosechas,
+} from "./cosechasQuery";
+
+const ORDENES_BALANCE = [
+  "fechaSiembra",
+  "fechaEstimadaCosecha",
+  "finca",
+  "lote",
+  "ciclo",
+  "lbTotalEstimado",
+  "lbCosechado",
+  "diferencia",
+  "lbsMetroLineal",
+] as const;
 
 export type FiltrosBalanceCosechas = {
+  page: number;
+  limit: number;
+  sortBy: (typeof ORDENES_BALANCE)[number];
+  sortDir: "asc" | "desc";
   fincaId?: string;
   cultivoId?: string;
+  cicloLoteId?: string;
+  loteId?: string;
   estado?: "ABIERTO" | "CERRADO";
+  q?: string;
   anio?: number;
   semanaInicio?: number;
   semanaFin?: number;
@@ -46,7 +71,7 @@ function redondear2(value: Prisma.Decimal): Prisma.Decimal {
   return value.toDecimalPlaces(2);
 }
 
-function leerCurva(value: Prisma.JsonValue | null): number[] | null {
+export function leerCurvaSemanal(value: Prisma.JsonValue | null): number[] | null {
   if (!Array.isArray(value) || value.length === 0) return null;
   const curva: number[] = [];
   for (const punto of value) {
@@ -56,7 +81,7 @@ function leerCurva(value: Prisma.JsonValue | null): number[] | null {
   return curva.some((punto) => punto > 0) ? curva : null;
 }
 
-function fechaEstimadaDe(
+export function fechaEstimadaDe(
   ciclo: {
     fecha_estimada_cosecha: Date | null;
     fechasiembra: Date | null;
@@ -74,7 +99,7 @@ function fechaEstimadaDe(
   return null;
 }
 
-function proyectarSemanas(
+export function proyectarSemanas(
   tipoCosecha: string,
   total: Prisma.Decimal | null,
   fechaEstimada: Date | null,
@@ -132,6 +157,12 @@ function leerEntero(
 }
 
 export function leerFiltrosBalanceCosechas(query: Record<string, unknown>): FiltrosBalanceCosechas {
+  const { page, limit } = leerPaginacionCosechas(query, 50);
+  const { sortBy, sortDir } = leerOrdenCosechas(
+    query,
+    ORDENES_BALANCE,
+    "fechaEstimadaCosecha",
+  );
   const estado = query.estado;
   if (estado !== undefined && estado !== "ABIERTO" && estado !== "CERRADO") {
     throw new CosechasError("estado debe ser ABIERTO o CERRADO.", 400, "ESTADO_CICLO_INVALIDO");
@@ -165,19 +196,17 @@ export function leerFiltrosBalanceCosechas(query: Record<string, unknown>): Filt
     );
   }
 
-  const fincaId = query.fincaId;
-  const cultivoId = query.cultivoId;
-  if (fincaId !== undefined && (typeof fincaId !== "string" || !fincaId.trim())) {
-    throw new CosechasError("fincaId no es válido.", 400, "FILTRO_INVALIDO");
-  }
-  if (cultivoId !== undefined && (typeof cultivoId !== "string" || !cultivoId.trim())) {
-    throw new CosechasError("cultivoId no es válido.", 400, "FILTRO_INVALIDO");
-  }
-
   return {
-    fincaId: typeof fincaId === "string" ? fincaId.trim() : undefined,
-    cultivoId: typeof cultivoId === "string" ? cultivoId.trim() : undefined,
+    page,
+    limit,
+    sortBy,
+    sortDir,
+    fincaId: leerTextoCosechas(query, "fincaId"),
+    cultivoId: leerTextoCosechas(query, "cultivoId"),
+    cicloLoteId: leerTextoCosechas(query, "cicloLoteId"),
+    loteId: leerTextoCosechas(query, "loteId"),
     estado: estado as FiltrosBalanceCosechas["estado"],
+    q: leerTextoCosechas(query, "q"),
     anio,
     semanaInicio,
     semanaFin,
@@ -185,8 +214,7 @@ export function leerFiltrosBalanceCosechas(query: Record<string, unknown>): Filt
   };
 }
 
-export const balanceCosechasService = {
-  async obtener(filtros: FiltrosBalanceCosechas) {
+async function calcularBalanceCosechas(filtros: FiltrosBalanceCosechas) {
     const anio = filtros.anio ?? anioActualGT();
     const semanasAnio = semanasCosechaDelAnio(anio);
     const semanaInicio = filtros.semanaInicio ?? 1;
@@ -194,12 +222,31 @@ export const balanceCosechasService = {
     const where: Prisma.ciclo_loteWhereInput = {
       ...(filtros.estado ? { estado: filtros.estado } : {}),
       ...(filtros.cultivoId ? { cultivoid: filtros.cultivoId } : {}),
+      ...(filtros.cicloLoteId ? { id: filtros.cicloLoteId } : {}),
+      ...(filtros.loteId ? { loteid: filtros.loteId } : {}),
       ...(filtros.fincaId ? { lote: { is: { finca: { is: { id: filtros.fincaId } } } } } : {}),
+      ...(filtros.q
+        ? {
+            OR: [
+              { codigo: { contains: filtros.q, mode: "insensitive" } },
+              { lote: { is: { codigo: { contains: filtros.q, mode: "insensitive" } } } },
+              {
+                lote: {
+                  is: {
+                    finca: { is: { nombre: { contains: filtros.q, mode: "insensitive" } } },
+                  },
+                },
+              },
+              { cultivo: { is: { nombre: { contains: filtros.q, mode: "insensitive" } } } },
+              { cultivo: { is: { variedad: { contains: filtros.q, mode: "insensitive" } } } },
+            ],
+          }
+        : {}),
     };
 
     const ciclos = await prisma.ciclo_lote.findMany({
       where,
-      orderBy: [{ lote: { codigo: "asc" } }, { codigo: "asc" }],
+      orderBy: [{ id: "asc" }],
       include: {
         lote: { include: { finca: true } },
         cultivo: true,
@@ -246,7 +293,7 @@ export const balanceCosechasService = {
       const lbsMetroLinealDecimal = ciclo.areametroslineales && ciclo.areametroslineales.gt(0)
         ? redondear2(lbCosechadoDecimal.div(ciclo.areametroslineales))
         : null;
-      const curva = leerCurva(ciclo.cultivo.curva_semanal);
+      const curva = leerCurvaSemanal(ciclo.cultivo.curva_semanal);
       const proyeccionSemanal = proyectarSemanas(
         ciclo.cultivo.tipo_cosecha,
         lbTotalDecimal,
@@ -349,20 +396,59 @@ export const balanceCosechasService = {
       return suma.plus(boleta.libras.minus(asignadas));
     }, new Prisma.Decimal(0));
 
-    const totalEstimado = filas.reduce(
-      (suma, fila) => suma + (fila.lbTotalEstimado ?? 0),
-      0,
-    );
-    const totalCosechado = filas.reduce((suma, fila) => suma + fila.lbCosechado, 0);
-    const diferenciaTotal = filas.reduce(
-      (suma, fila) => suma + (fila.diferencia ?? 0),
-      0,
-    );
+    const getSortValue = (fila: (typeof filas)[number]): unknown => {
+      switch (filtros.sortBy) {
+        case "fechaSiembra": return fila.fechasiembra;
+        case "fechaEstimadaCosecha": return fila.fechaEstimadaCosecha;
+        case "finca": return fila.fincaNombre;
+        case "lote": return fila.loteCodigo;
+        case "ciclo": return fila.cicloCodigo;
+        case "lbTotalEstimado": return fila.lbTotalEstimado;
+        case "lbCosechado": return fila.lbCosechado;
+        case "diferencia": return fila.diferencia;
+        case "lbsMetroLineal": return fila.lbsMetroLineal;
+      }
+    };
+    const direccion = filtros.sortDir === "asc" ? 1 : -1;
+    filas.sort((a, b) => {
+      const left = getSortValue(a);
+      const right = getSortValue(b);
+      if (left === null || left === undefined) return right === null || right === undefined ? a.cicloLoteId.localeCompare(b.cicloLoteId) : 1;
+      if (right === null || right === undefined) return -1;
+      let comparison: number;
+      if (left instanceof Date && right instanceof Date) {
+        comparison = left.getTime() - right.getTime();
+      } else if (typeof left === "number" && typeof right === "number") {
+        comparison = left - right;
+      } else {
+        comparison = String(left).localeCompare(String(right), "es", { sensitivity: "base" });
+      }
+      return comparison === 0
+        ? a.cicloLoteId.localeCompare(b.cicloLoteId)
+        : comparison * direccion;
+    });
 
-    return {
-      ok: true as const,
-      filas,
-      semanas: semanas.map((semana) => {
+    const totalEstimado = filas.reduce(
+      (suma, fila) => suma.plus(fila.lbTotalEstimado ?? 0),
+      new Prisma.Decimal(0),
+    );
+    const totalCosechado = filas.reduce(
+      (suma, fila) => suma.plus(fila.lbCosechado),
+      new Prisma.Decimal(0),
+    );
+    const totalVendidas = filas.reduce(
+      (suma, fila) => suma.plus(fila.lbVendidas),
+      new Prisma.Decimal(0),
+    );
+    const totalRechazo = filas.reduce(
+      (suma, fila) => suma.plus(fila.lbRechazo),
+      new Prisma.Decimal(0),
+    );
+    const diferenciaTotal = filas.reduce(
+      (suma, fila) => suma.plus(fila.diferencia ?? 0),
+      new Prisma.Decimal(0),
+    );
+    const semanasSalida = semanas.map((semana) => {
         const totales = totalesPorSemana.get(semana.key)!;
         return {
           key: semana.key,
@@ -372,28 +458,51 @@ export const balanceCosechasService = {
           totalProyectado: aNumero(redondear2(totales.proyectado)),
           totalReal: aNumero(redondear2(totales.real)),
         };
-      }),
+      });
+
+    return {
+      filas,
+      semanas: semanasSalida,
       resumen: {
-        totalEstimado: Number(totalEstimado.toFixed(2)),
-        totalCosechado: Number(totalCosechado.toFixed(2)),
-        diferenciaTotal: Number(diferenciaTotal.toFixed(2)),
+        totalCiclos: filas.length,
+        totalEstimado: aNumero(redondear2(totalEstimado)),
+        totalCosechado: aNumero(redondear2(totalCosechado)),
+        totalVendidas: aNumero(redondear2(totalVendidas)),
+        totalRechazo: aNumero(redondear2(totalRechazo)),
+        diferenciaTotal: aNumero(redondear2(diferenciaTotal)),
+        porcentajeCumplimiento: totalEstimado.gt(0)
+          ? Number(totalCosechado.div(totalEstimado).mul(100).toDecimalPlaces(2).toString())
+          : null,
         boletasPendientesCount: boletasPendientes.length,
         librasPendientesAsignar: aNumero(redondear2(librasPendientesAsignar)),
       },
     };
-  },
-};
-
-function csvCelda(value: unknown): string {
-  const texto = value === null || value === undefined
-    ? ""
-    : typeof value === "object"
-      ? JSON.stringify(value)
-      : String(value);
-  return `"${texto.replace(/"/g, '""')}"`;
 }
 
-export function balanceCosechasCsv(balance: Awaited<ReturnType<typeof balanceCosechasService.obtener>>): string {
+export const balanceCosechasService = {
+  async obtener(filtros: FiltrosBalanceCosechas) {
+    const balance = await calcularBalanceCosechas(filtros);
+    const total = balance.filas.length;
+    const inicio = (filtros.page - 1) * filtros.limit;
+    return {
+      ok: true as const,
+      page: filtros.page,
+      limit: filtros.limit,
+      total,
+      totalPages: Math.ceil(total / filtros.limit),
+      ...balance,
+      filas: balance.filas.slice(inicio, inicio + filtros.limit),
+    };
+  },
+
+  async exportar(filtros: FiltrosBalanceCosechas) {
+    return { ok: true as const, ...await calcularBalanceCosechas(filtros) };
+  },
+}
+
+export function balanceCosechasCsv(
+  balance: Awaited<ReturnType<typeof balanceCosechasService.exportar>>,
+): string {
   const columnas: Array<[string, (fila: (typeof balance.filas)[number]) => unknown]> = [
     ["cicloLoteId", (fila) => fila.cicloLoteId],
     ["cicloCodigo", (fila) => fila.cicloCodigo],
@@ -414,9 +523,8 @@ export function balanceCosechasCsv(balance: Awaited<ReturnType<typeof balanceCos
     ["proyeccionSemanal", (fila) => fila.proyeccionSemanal],
     ["realSemanal", (fila) => fila.realSemanal],
   ];
-  const header = columnas.map(([nombre]) => csvCelda(nombre)).join(",");
   const filas = balance.filas.map((fila) =>
-    columnas.map(([, leer]) => csvCelda(leer(fila))).join(","),
+    columnas.map(([, leer]) => leer(fila)),
   );
-  return `\uFEFF${[header, ...filas].join("\r\n")}`;
+  return serializarCsv(columnas.map(([nombre]) => nombre), filas);
 }

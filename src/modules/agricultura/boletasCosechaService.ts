@@ -30,11 +30,29 @@ export type EditarBoletaCosechaInput = Partial<CrearBoletaCosechaInput>;
 export type FiltrosBoletaCosecha = {
   page: number;
   limit: number;
+  sortBy:
+    | "fechaEnvio"
+    | "numeroBoleta"
+    | "empacadora"
+    | "estado"
+    | "libras"
+    | "librasRechazo"
+    | "librasVendidas"
+    | "createdat";
+  sortDir: "asc" | "desc";
   estado?: "PENDIENTE" | "DESGLOSADA" | "LIQUIDADA" | "ANULADA";
+  estadoCiclo?: "ABIERTO" | "CERRADO";
   empacadoraId?: string;
+  fincaId?: string;
+  loteId?: string;
+  cicloLoteId?: string;
+  cultivoId?: string;
   fechaInicio?: Date;
   fechaFin?: Date;
-  soloPendientes: boolean;
+  soloPendientes?: boolean;
+  conRechazo?: boolean;
+  lbsMin?: number;
+  lbsMax?: number;
   q?: string;
 };
 
@@ -61,6 +79,228 @@ export function normalizarNumeroBoleta(value: string | null | undefined): string
 
 function numero(value: Prisma.Decimal): number {
   return value.toDecimalPlaces(2).toNumber();
+}
+
+function numeroNullable(value: Prisma.Decimal | null): number | null {
+  return value === null ? null : numero(value);
+}
+
+function filtroCiclo(filtros: FiltrosBoletaCosecha): Prisma.ciclo_loteWhereInput {
+  return {
+    ...(filtros.cicloLoteId ? { id: filtros.cicloLoteId } : {}),
+    ...(filtros.loteId ? { loteid: filtros.loteId } : {}),
+    ...(filtros.cultivoId ? { cultivoid: filtros.cultivoId } : {}),
+    ...(filtros.estadoCiclo ? { estado: filtros.estadoCiclo } : {}),
+    ...(filtros.fincaId
+      ? { lote: { is: { finca: { is: { id: filtros.fincaId } } } } }
+      : {}),
+  };
+}
+
+function tieneFiltroCiclo(filtros: FiltrosBoletaCosecha): boolean {
+  return Boolean(filtros.cicloLoteId || filtros.loteId || filtros.fincaId || filtros.cultivoId);
+}
+
+function whereBoletas(filtros: FiltrosBoletaCosecha): Prisma.boleta_cosechaWhereInput {
+  const and: Prisma.boleta_cosechaWhereInput[] = [];
+  const cicloWhere = filtroCiclo(filtros);
+  if (Object.keys(cicloWhere).length > 0) {
+    and.push({ cosecha: { some: { ciclo_lote: { is: cicloWhere } } } });
+  }
+  if (filtros.estado) and.push({ estado: filtros.estado });
+  if (filtros.soloPendientes) and.push({ estado: "PENDIENTE" });
+  if (filtros.conRechazo === true) {
+    and.push({
+      OR: [
+        { libras_rechazo: { gt: 0 } },
+        { cosecha: { some: { libras_rechazo: { gt: 0 } } } },
+      ],
+    });
+  } else if (filtros.conRechazo === false) {
+    and.push({
+      AND: [
+        { OR: [{ libras_rechazo: null }, { libras_rechazo: 0 }] },
+        { cosecha: { none: { libras_rechazo: { gt: 0 } } } },
+      ],
+    });
+  }
+  if (filtros.q) {
+    const contains = { contains: filtros.q, mode: "insensitive" as const };
+    and.push({
+      OR: [
+        { numero_boleta: contains },
+        { numero_envio: contains },
+        { codigo_trazabilidad: contains },
+        { observaciones: contains },
+        { empacadora: { is: { nombre: contains } } },
+        {
+          cosecha: {
+            some: {
+              OR: [
+                { ciclo_lote: { is: { codigo: contains } } },
+                { ciclo_lote: { is: { lote: { is: { codigo: contains } } } } },
+                {
+                  ciclo_lote: {
+                    is: {
+                      lote: {
+                        is: { finca: { is: { nombre: contains } } },
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      ],
+    });
+  }
+
+  return {
+    ...(filtros.empacadoraId ? { empacadoraid: filtros.empacadoraId } : {}),
+    ...(filtros.fechaInicio || filtros.fechaFin
+      ? {
+          fecha_envio: {
+            ...(filtros.fechaInicio ? { gte: filtros.fechaInicio } : {}),
+            ...(filtros.fechaFin ? { lte: filtros.fechaFin } : {}),
+          },
+        }
+      : {}),
+    ...(filtros.lbsMin !== undefined || filtros.lbsMax !== undefined
+      ? {
+          libras: {
+            ...(filtros.lbsMin !== undefined ? { gte: filtros.lbsMin } : {}),
+            ...(filtros.lbsMax !== undefined ? { lte: filtros.lbsMax } : {}),
+          },
+        }
+      : {}),
+    ...(and.length > 0 ? { AND: and } : {}),
+  };
+}
+
+function ordenBoletas(
+  sortBy: FiltrosBoletaCosecha["sortBy"],
+  sortDir: "asc" | "desc",
+): Prisma.boleta_cosechaOrderByWithRelationInput[] {
+  let primary: Prisma.boleta_cosechaOrderByWithRelationInput;
+  switch (sortBy) {
+    case "fechaEnvio": primary = { fecha_envio: sortDir }; break;
+    case "numeroBoleta": primary = { numero_boleta: sortDir }; break;
+    case "empacadora": primary = { empacadora: { nombre: sortDir } }; break;
+    case "estado": primary = { estado: sortDir }; break;
+    case "libras": primary = { libras: sortDir }; break;
+    case "librasRechazo": primary = { libras_rechazo: sortDir }; break;
+    case "librasVendidas": primary = { libras_vendidas: sortDir }; break;
+    case "createdat": primary = { createdat: sortDir }; break;
+  }
+  return [primary, { id: "desc" }];
+}
+
+async function consultarBoletas(filtros: FiltrosBoletaCosecha, paginar: boolean) {
+  const where = whereBoletas(filtros);
+  const cicloWhere = filtroCiclo(filtros);
+  const usaLibrasFiltradas = tieneFiltroCiclo(filtros);
+  const [total, cabeceras, asignadas, pendientes, filtradas, boletas] = await Promise.all([
+    prisma.boleta_cosecha.count({ where }),
+    prisma.boleta_cosecha.aggregate({
+      where,
+      _sum: {
+        libras: true,
+        libras_rechazo: true,
+        libras_vendidas: true,
+      },
+    }),
+    prisma.cosecha.aggregate({
+      where: { boleta_cosecha: { is: where } },
+      _sum: { libras_campo: true },
+    }),
+    prisma.boleta_cosecha.count({ where: { AND: [where, { estado: "PENDIENTE" }] } }),
+    usaLibrasFiltradas
+      ? prisma.cosecha.aggregate({
+          where: {
+            boleta_cosecha: { is: where },
+            ciclo_lote: { is: cicloWhere },
+          },
+          _sum: { libras_campo: true },
+        })
+      : Promise.resolve(null),
+    prisma.boleta_cosecha.findMany({
+      where,
+      orderBy: ordenBoletas(filtros.sortBy, filtros.sortDir),
+      ...(paginar
+        ? {
+            skip: (filtros.page - 1) * filtros.limit,
+            take: filtros.limit,
+          }
+        : {}),
+      include: { empacadora: { select: { id: true, nombre: true } } },
+    }),
+  ]);
+  const pageIds = boletas.map((boleta) => boleta.id);
+  const [asignadasPorBoleta, filtradasPorBoleta] = await Promise.all([
+    pageIds.length
+      ? prisma.cosecha.groupBy({
+          by: ["boleta_cosechaid"],
+          where: { boleta_cosechaid: { in: pageIds } },
+          _sum: { libras_campo: true },
+          _count: { _all: true },
+        })
+      : Promise.resolve([]),
+    usaLibrasFiltradas && pageIds.length
+      ? prisma.cosecha.groupBy({
+          by: ["boleta_cosechaid"],
+          where: {
+            boleta_cosechaid: { in: pageIds },
+            ciclo_lote: { is: cicloWhere },
+          },
+          _sum: { libras_campo: true },
+        })
+      : Promise.resolve([]),
+  ]);
+  const asignaciones = new Map(asignadasPorBoleta.map((row) => [
+    row.boleta_cosechaid,
+    { libras: row._sum.libras_campo ?? new Prisma.Decimal(0), cortes: row._count._all },
+  ]));
+  const librasPorFiltro = new Map(filtradasPorBoleta.map((row) => [
+    row.boleta_cosechaid,
+    row._sum.libras_campo ?? new Prisma.Decimal(0),
+  ]));
+  const salida = boletas.map((boleta) => {
+    const asignacion = asignaciones.get(boleta.id);
+    const librasAsignadas = asignacion?.libras ?? new Prisma.Decimal(0);
+    return {
+      ...boleta,
+      empacadoraNombre: boleta.empacadora.nombre,
+      librasAsignadas: numero(librasAsignadas),
+      librasPendientes: numero(boleta.libras.minus(librasAsignadas)),
+      totalCosechas: asignacion?.cortes ?? 0,
+      librasFiltradas: usaLibrasFiltradas
+        ? numero(librasPorFiltro.get(boleta.id) ?? new Prisma.Decimal(0))
+        : null,
+    };
+  });
+  const totalLibras = cabeceras._sum.libras ?? new Prisma.Decimal(0);
+  const totalLibrasAsignadas = asignadas._sum.libras_campo ?? new Prisma.Decimal(0);
+
+  return {
+    page: filtros.page,
+    limit: filtros.limit,
+    total,
+    totalPages: Math.ceil(total / filtros.limit),
+    resumen: {
+      totalBoletas: total,
+      totalLibras: numero(totalLibras),
+      totalLibrasAsignadas: numero(totalLibrasAsignadas),
+      totalLibrasPendientes: numero(totalLibras.minus(totalLibrasAsignadas)),
+      totalLibrasRechazo: numeroNullable(cabeceras._sum.libras_rechazo),
+      totalLibrasVendidas: numeroNullable(cabeceras._sum.libras_vendidas),
+      boletasPendientes: pendientes,
+      totalLibrasFiltradas: usaLibrasFiltradas
+        ? numero(filtradas?._sum.libras_campo ?? new Prisma.Decimal(0))
+        : null,
+    },
+    boletas: salida,
+  };
 }
 
 async function saldoDe(
@@ -159,59 +399,12 @@ async function eliminarDesgloseEnTx(
 }
 
 export const boletasCosechaService = {
-  async listar(filtros: FiltrosBoletaCosecha) {
-    const where: Prisma.boleta_cosechaWhereInput = {};
-    if (filtros.estado) where.estado = filtros.estado;
-    if (filtros.empacadoraId) where.empacadoraid = filtros.empacadoraId;
-    if (filtros.soloPendientes) where.estado = "PENDIENTE";
-    if (filtros.fechaInicio || filtros.fechaFin) {
-      where.fecha_envio = {
-        ...(filtros.fechaInicio ? { gte: filtros.fechaInicio } : {}),
-        ...(filtros.fechaFin ? { lte: filtros.fechaFin } : {}),
-      };
-    }
-    if (filtros.q) {
-      where.OR = [
-        { numero_boleta: { contains: filtros.q, mode: "insensitive" } },
-        { numero_envio: { contains: filtros.q, mode: "insensitive" } },
-        { codigo_trazabilidad: { contains: filtros.q, mode: "insensitive" } },
-      ];
-    }
+  listar(filtros: FiltrosBoletaCosecha) {
+    return consultarBoletas(filtros, true);
+  },
 
-    const [total, boletas] = await prisma.$transaction([
-      prisma.boleta_cosecha.count({ where }),
-      prisma.boleta_cosecha.findMany({
-        where,
-        orderBy: [{ fecha_envio: "desc" }, { createdat: "desc" }],
-        skip: (filtros.page - 1) * filtros.limit,
-        take: filtros.limit,
-        include: {
-          empacadora: { select: { id: true, nombre: true } },
-          cosecha: { select: { libras_campo: true } },
-        },
-      }),
-    ]);
-
-    return {
-      page: filtros.page,
-      limit: filtros.limit,
-      total,
-      totalPages: Math.ceil(total / filtros.limit),
-      boletas: boletas.map((boleta) => {
-        const asignadas = boleta.cosecha.reduce(
-          (acumulado, cosecha) => acumulado.plus(cosecha.libras_campo),
-          new Prisma.Decimal(0),
-        ).toDecimalPlaces(2);
-        const { cosecha, ...campos } = boleta;
-        return {
-          ...campos,
-          empacadoraNombre: boleta.empacadora.nombre,
-          librasAsignadas: numero(asignadas),
-          librasPendientes: numero(boleta.libras.minus(asignadas).toDecimalPlaces(2)),
-          totalCosechas: cosecha.length,
-        };
-      }),
-    };
+  exportar(filtros: FiltrosBoletaCosecha) {
+    return consultarBoletas(filtros, false);
   },
 
   async obtener(id: string) {

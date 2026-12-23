@@ -1,7 +1,9 @@
 import { Response, Router } from "express";
 import prisma from "../../core/prisma";
 import { authenticateToken, AuthRequest } from "../../core/middlewares/auth";
-import { finDelDiaGT, parsearFechaNegocioOpcional } from "../../core/tiempo";
+import { serializarCsv } from "../../core/csv";
+import { parsearFechaNegocioOpcional } from "../../core/tiempo";
+import { analisisCosechaService, FiltrosAnalisisCosecha } from "./analisisCosechaService";
 import {
   balanceCosechasCsv,
   balanceCosechasService,
@@ -10,9 +12,42 @@ import {
 import { boletasCosechaService, CrearDesgloseInput } from "./boletasCosechaService";
 import { soloCosechas } from "./cosechasAuth";
 import { CosechasError, responderErrorCosechas } from "./cosechasErrors";
-import { cosechasService, FiltrosCosecha } from "./cosechasService";
+import { cosechasService, FiltrosCosecha, SortCosecha } from "./cosechasService";
+import {
+  leerBooleanoCosechas,
+  leerFechaCosechas,
+  leerNumeroCosechas,
+  leerOrdenCosechas,
+  leerPaginacionCosechas,
+  leerTextoCosechas,
+} from "./cosechasQuery";
 
 const router = Router();
+const ESTADOS_BOLETA = ["PENDIENTE", "DESGLOSADA", "LIQUIDADA", "ANULADA"] as const;
+const ESTADOS_CICLO = ["ABIERTO", "CERRADO"] as const;
+const ORDENES = [
+  "fecha",
+  "librasCampo",
+  "librasVendidas",
+  "librasRechazo",
+  "fechaEnvio",
+  "numeroBoleta",
+  "empacadora",
+  "finca",
+  "lote",
+  "ciclo",
+  "cultivo",
+  "estadoBoleta",
+  "createdat",
+] as const satisfies readonly SortCosecha[];
+const ORDENES_ANALISIS = [
+  "fecha",
+  "librasCampo",
+  "librasVendidas",
+  "librasRechazo",
+  "numeroBoleta",
+  "empacadora",
+] as const;
 
 function campo(body: Record<string, unknown>, camel: string, snake: string): unknown {
   if (Object.prototype.hasOwnProperty.call(body, camel)) return body[camel];
@@ -58,32 +93,81 @@ function leerFecha(value: unknown, campoNombre: string, optional = false): Date 
   return parsed;
 }
 
-function queryString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
 function filtrosCosecha(req: AuthRequest): FiltrosCosecha {
-  const fechaInicioText = queryString(req.query.fechaInicio);
-  const fechaFinText = queryString(req.query.fechaFin);
-  const fechaInicio = fechaInicioText
-    ? leerFecha(fechaInicioText, "fechaInicio")
-    : undefined;
-  const fechaFinBase = fechaFinText
-    ? leerFecha(fechaFinText, "fechaFin")
-    : undefined;
-  const fechaFin = fechaFinBase ? finDelDiaGT(fechaFinBase) : undefined;
+  const query = req.query as Record<string, unknown>;
+  const { page, limit } = leerPaginacionCosechas(query);
+  const { sortBy, sortDir } = leerOrdenCosechas(query, ORDENES, "fecha");
+  const fechaInicio = leerFechaCosechas(query.fechaInicio, "fechaInicio");
+  const fechaFin = leerFechaCosechas(query.fechaFin, "fechaFin", true);
+  const fechaEnvioInicio = leerFechaCosechas(query.fechaEnvioInicio, "fechaEnvioInicio");
+  const fechaEnvioFin = leerFechaCosechas(query.fechaEnvioFin, "fechaEnvioFin", true);
   if (fechaInicio && fechaFin && fechaInicio > fechaFin) {
     throw new CosechasError("fechaInicio no puede ser posterior a fechaFin.", 400, "RANGO_FECHAS_INVALIDO");
   }
 
+  if (fechaEnvioInicio && fechaEnvioFin && fechaEnvioInicio > fechaEnvioFin) {
+    throw new CosechasError(
+      "fechaEnvioInicio no puede ser posterior a fechaEnvioFin.",
+      400,
+      "RANGO_FECHAS_INVALIDO",
+    );
+  }
+  const estadoBoleta = leerTextoCosechas(query, "estadoBoleta");
+  if (estadoBoleta && !ESTADOS_BOLETA.includes(estadoBoleta as (typeof ESTADOS_BOLETA)[number])) {
+    throw new CosechasError("estadoBoleta no es válido.", 400, "ESTADO_BOLETA_INVALIDO");
+  }
+  const estadoCiclo = leerTextoCosechas(query, "estadoCiclo");
+  if (estadoCiclo && !ESTADOS_CICLO.includes(estadoCiclo as (typeof ESTADOS_CICLO)[number])) {
+    throw new CosechasError("estadoCiclo no es válido.", 400, "ESTADO_CICLO_INVALIDO");
+  }
+  const lbsMin = leerNumeroCosechas(query, "lbsMin");
+  const lbsMax = leerNumeroCosechas(query, "lbsMax");
+  if (lbsMin !== undefined && lbsMax !== undefined && lbsMin > lbsMax) {
+    throw new CosechasError("lbsMin no puede ser mayor que lbsMax.", 400, "RANGO_LIBRAS_INVALIDO");
+  }
+
   return {
-    boletaCosechaId: queryString(req.query.boletaCosechaId),
-    cicloLoteId: queryString(req.query.cicloLoteId),
-    loteId: queryString(req.query.loteId),
-    fincaId: queryString(req.query.fincaId),
-    cultivoId: queryString(req.query.cultivoId),
+    page,
+    limit,
+    sortBy,
+    sortDir,
+    boletaCosechaId: leerTextoCosechas(query, "boletaCosechaId"),
+    cicloLoteId: leerTextoCosechas(query, "cicloLoteId"),
+    loteId: leerTextoCosechas(query, "loteId"),
+    fincaId: leerTextoCosechas(query, "fincaId"),
+    cultivoId: leerTextoCosechas(query, "cultivoId"),
+    empacadoraId: leerTextoCosechas(query, "empacadoraId"),
+    estadoBoleta: estadoBoleta as FiltrosCosecha["estadoBoleta"],
+    estadoCiclo: estadoCiclo as FiltrosCosecha["estadoCiclo"],
     fechaInicio,
     fechaFin,
+    fechaEnvioInicio,
+    fechaEnvioFin,
+    conRechazo: leerBooleanoCosechas(query, "conRechazo"),
+    lbsMin,
+    lbsMax,
+    q: leerTextoCosechas(query, "q"),
+  };
+}
+
+function filtrosAnalisis(req: AuthRequest): FiltrosAnalisisCosecha {
+  const query = req.query as Record<string, unknown>;
+  const { page, limit } = leerPaginacionCosechas(query);
+  const { sortBy, sortDir } = leerOrdenCosechas(query, ORDENES_ANALISIS, "fecha");
+  const fechaInicio = leerFechaCosechas(query.fechaInicio, "fechaInicio");
+  const fechaFin = leerFechaCosechas(query.fechaFin, "fechaFin", true);
+  if (fechaInicio && fechaFin && fechaInicio > fechaFin) {
+    throw new CosechasError("fechaInicio no puede ser posterior a fechaFin.", 400, "RANGO_FECHAS_INVALIDO");
+  }
+  return {
+    cicloLoteId: req.params.cicloLoteId,
+    fechaInicio,
+    fechaFin,
+    empacadoraId: leerTextoCosechas(query, "empacadoraId"),
+    page,
+    limit,
+    sortBy,
+    sortDir,
   };
 }
 
@@ -139,10 +223,70 @@ router.get("/empacadoras", authenticateToken, soloCosechas, async (_req: AuthReq
   }
 });
 
+router.get("/export", authenticateToken, soloCosechas, async (req: AuthRequest, res: Response) => {
+  try {
+    const listado = await cosechasService.exportar(filtrosCosecha(req));
+    const headers = [
+      "id", "fecha", "libras_campo", "libras_vendidas", "libras_rechazo", "observaciones",
+      "createdat", "boleta_id", "numero_boleta", "numero_envio", "codigo_trazabilidad",
+      "estado_boleta", "fecha_envio", "libras_boleta", "empacadora_id", "empacadora_nombre",
+      "ciclo_lote_id", "ciclo_codigo", "estado_ciclo", "lote_id", "lote_codigo", "finca_id",
+      "finca_nombre", "cultivo_id", "cultivo_nombre", "cultivo_variedad",
+    ];
+    const rows = listado.cosechas.map((cosecha) => [
+      cosecha.id,
+      cosecha.fecha,
+      cosecha.libras_campo,
+      cosecha.libras_vendidas,
+      cosecha.libras_rechazo,
+      cosecha.observaciones,
+      cosecha.createdat,
+      cosecha.boleta_cosecha.id,
+      cosecha.boleta_cosecha.numero_boleta,
+      cosecha.boleta_cosecha.numero_envio,
+      cosecha.boleta_cosecha.codigo_trazabilidad,
+      cosecha.boleta_cosecha.estado,
+      cosecha.boleta_cosecha.fecha_envio,
+      cosecha.boleta_cosecha.libras,
+      cosecha.boleta_cosecha.empacadora.id,
+      cosecha.boleta_cosecha.empacadora.nombre,
+      cosecha.ciclo_lote.id,
+      cosecha.ciclo_lote.codigo,
+      cosecha.ciclo_lote.estado,
+      cosecha.ciclo_lote.lote.id,
+      cosecha.ciclo_lote.lote.codigo,
+      cosecha.ciclo_lote.lote.finca.id,
+      cosecha.ciclo_lote.lote.finca.nombre,
+      cosecha.ciclo_lote.cultivo.id,
+      cosecha.ciclo_lote.cultivo.nombre,
+      cosecha.ciclo_lote.cultivo.variedad,
+    ]);
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="historial_cosechas.csv"');
+    return res.send(serializarCsv(headers, rows));
+  } catch (error) {
+    return responderErrorCosechas(res, error, "GET /api/cosechas/export");
+  }
+});
+
+router.get(
+  "/ciclos/:cicloLoteId/analisis",
+  authenticateToken,
+  soloCosechas,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const analisis = await analisisCosechaService.obtener(filtrosAnalisis(req));
+      return res.json(analisis);
+    } catch (error) {
+      return responderErrorCosechas(res, error, "GET /api/cosechas/ciclos/:cicloLoteId/analisis");
+    }
+  },
+);
+
 router.get("/balance/export", authenticateToken, soloCosechas, async (req: AuthRequest, res: Response) => {
   try {
     const filtros = leerFiltrosBalanceCosechas(req.query as Record<string, unknown>);
-    const balance = await balanceCosechasService.obtener(filtros);
+    const balance = await balanceCosechasService.exportar(filtros);
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", 'attachment; filename="balance_cosechas.csv"');
     return res.send(balanceCosechasCsv(balance));
@@ -177,8 +321,8 @@ router.post("/", authenticateToken, soloCosechas, async (req: AuthRequest, res: 
 
 router.get("/", authenticateToken, soloCosechas, async (req: AuthRequest, res: Response) => {
   try {
-    const cosechas = await cosechasService.getListadoCosechas(filtrosCosecha(req));
-    return res.json({ ok: true, cosechas });
+    const listado = await cosechasService.listar(filtrosCosecha(req));
+    return res.json({ ok: true, ...listado });
   } catch (error) {
     return responderErrorCosechas(res, error, "GET /api/cosechas");
   }

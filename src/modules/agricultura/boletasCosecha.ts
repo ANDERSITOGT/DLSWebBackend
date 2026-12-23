@@ -1,8 +1,17 @@
 import { Router } from "express";
-import { finDelDiaGT, parsearFechaNegocioOpcional } from "../../core/tiempo";
+import { parsearFechaNegocioOpcional } from "../../core/tiempo";
 import { authenticateToken, AuthRequest } from "../../core/middlewares/auth";
+import { serializarCsv } from "../../core/csv";
 import { CosechasError, responderErrorCosechas } from "./cosechasErrors";
 import { soloCosechas } from "./cosechasAuth";
+import {
+  leerBooleanoCosechas,
+  leerFechaCosechas,
+  leerNumeroCosechas,
+  leerOrdenCosechas,
+  leerPaginacionCosechas,
+  leerTextoCosechas,
+} from "./cosechasQuery";
 import {
   boletasCosechaService,
   CrearBoletaCosechaInput,
@@ -13,6 +22,17 @@ import {
 
 const router = Router();
 const ESTADOS = ["PENDIENTE", "DESGLOSADA", "LIQUIDADA", "ANULADA"] as const;
+const ESTADOS_CICLO = ["ABIERTO", "CERRADO"] as const;
+const ORDENES = [
+  "fechaEnvio",
+  "numeroBoleta",
+  "empacadora",
+  "estado",
+  "libras",
+  "librasRechazo",
+  "librasVendidas",
+  "createdat",
+] as const;
 
 function campo(body: Record<string, unknown>, camel: string, snake: string): unknown {
   if (Object.prototype.hasOwnProperty.call(body, camel)) return body[camel];
@@ -61,58 +81,48 @@ function fechaRequerida(value: unknown, campoNombre: string): Date {
   return fecha;
 }
 
-function queryTexto(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
-function parsearFechaFiltro(value: unknown, campoNombre: string, fin = false): Date | undefined {
-  const texto = queryTexto(value);
-  if (!texto) return undefined;
-  const fecha = parsearFechaNegocioOpcional(texto, false);
-  if (!fecha) {
-    throw new CosechasError(`El filtro ${campoNombre} no es una fecha válida.`, 400, "FECHA_INVALIDA");
-  }
-  return fin ? finDelDiaGT(fecha) : fecha;
-}
-
-function paginacion(pageRaw: unknown, limitRaw: unknown) {
-  const page = pageRaw === undefined ? 1 : Number(pageRaw);
-  const limit = limitRaw === undefined ? 20 : Number(limitRaw);
-  if (!Number.isInteger(page) || page < 1) {
-    throw new CosechasError("page debe ser un entero mayor que cero.", 400, "PAGINACION_INVALIDA");
-  }
-  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
-    throw new CosechasError("limit debe ser un entero entre 1 y 100.", 400, "PAGINACION_INVALIDA");
-  }
-  return { page, limit };
-}
-
 function leerFiltros(req: AuthRequest): FiltrosBoletaCosecha {
-  const { page, limit } = paginacion(req.query.page, req.query.limit);
-  const estado = queryTexto(req.query.estado);
+  const query = req.query as Record<string, unknown>;
+  const { page, limit } = leerPaginacionCosechas(query);
+  const { sortBy, sortDir } = leerOrdenCosechas(query, ORDENES, "fechaEnvio");
+  const estado = leerTextoCosechas(query, "estado");
   if (estado && !ESTADOS.includes(estado as (typeof ESTADOS)[number])) {
     throw new CosechasError("El filtro estado no es válido.", 400, "ESTADO_BOLETA_INVALIDO");
   }
-
-  const soloPendientesRaw = queryTexto(req.query.soloPendientes);
-  if (soloPendientesRaw && !["true", "false"].includes(soloPendientesRaw.toLowerCase())) {
-    throw new CosechasError("soloPendientes debe ser true o false.", 400, "FILTRO_INVALIDO");
+  const estadoCiclo = leerTextoCosechas(query, "estadoCiclo");
+  if (estadoCiclo && !ESTADOS_CICLO.includes(estadoCiclo as (typeof ESTADOS_CICLO)[number])) {
+    throw new CosechasError("El filtro estadoCiclo no es válido.", 400, "ESTADO_CICLO_INVALIDO");
   }
-  const fechaInicio = parsearFechaFiltro(req.query.fechaInicio, "fechaInicio");
-  const fechaFin = parsearFechaFiltro(req.query.fechaFin, "fechaFin", true);
+  const fechaInicio = leerFechaCosechas(query.fechaInicio, "fechaInicio");
+  const fechaFin = leerFechaCosechas(query.fechaFin, "fechaFin", true);
   if (fechaInicio && fechaFin && fechaInicio > fechaFin) {
     throw new CosechasError("fechaInicio no puede ser posterior a fechaFin.", 400, "RANGO_FECHAS_INVALIDO");
+  }
+  const lbsMin = leerNumeroCosechas(query, "lbsMin");
+  const lbsMax = leerNumeroCosechas(query, "lbsMax");
+  if (lbsMin !== undefined && lbsMax !== undefined && lbsMin > lbsMax) {
+    throw new CosechasError("lbsMin no puede ser mayor que lbsMax.", 400, "RANGO_LIBRAS_INVALIDO");
   }
 
   return {
     page,
     limit,
+    sortBy,
+    sortDir,
     estado: estado as FiltrosBoletaCosecha["estado"],
-    empacadoraId: queryTexto(req.query.empacadoraId),
+    estadoCiclo: estadoCiclo as FiltrosBoletaCosecha["estadoCiclo"],
+    empacadoraId: leerTextoCosechas(query, "empacadoraId"),
+    fincaId: leerTextoCosechas(query, "fincaId"),
+    loteId: leerTextoCosechas(query, "loteId"),
+    cicloLoteId: leerTextoCosechas(query, "cicloLoteId"),
+    cultivoId: leerTextoCosechas(query, "cultivoId"),
     fechaInicio,
     fechaFin,
-    soloPendientes: soloPendientesRaw?.toLowerCase() === "true",
-    q: queryTexto(req.query.q),
+    soloPendientes: leerBooleanoCosechas(query, "soloPendientes"),
+    conRechazo: leerBooleanoCosechas(query, "conRechazo"),
+    lbsMin,
+    lbsMax,
+    q: leerTextoCosechas(query, "q"),
   };
 }
 
@@ -210,6 +220,41 @@ function validarDesglose(body: Record<string, unknown>): CrearDesgloseInput {
     observaciones: textoOpcional(campo(body, "observaciones", "observaciones"), "observaciones"),
   };
 }
+
+router.get("/export", authenticateToken, soloCosechas, async (req: AuthRequest, res) => {
+  try {
+    const listado = await boletasCosechaService.exportar(leerFiltros(req));
+    const headers = [
+      "id", "empacadora_id", "empacadora_nombre", "numero_boleta", "numero_envio",
+      "codigo_trazabilidad", "estado", "fecha_envio", "libras", "libras_asignadas",
+      "libras_pendientes", "libras_rechazo", "libras_vendidas", "total_cosechas",
+      "libras_filtradas", "observaciones",
+    ];
+    const rows = listado.boletas.map((boleta) => [
+      boleta.id,
+      boleta.empacadoraid,
+      boleta.empacadoraNombre,
+      boleta.numero_boleta,
+      boleta.numero_envio,
+      boleta.codigo_trazabilidad,
+      boleta.estado,
+      boleta.fecha_envio,
+      boleta.libras,
+      boleta.librasAsignadas,
+      boleta.librasPendientes,
+      boleta.libras_rechazo,
+      boleta.libras_vendidas,
+      boleta.totalCosechas,
+      boleta.librasFiltradas,
+      boleta.observaciones,
+    ]);
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="boletas_cosecha.csv"');
+    return res.send(serializarCsv(headers, rows));
+  } catch (error) {
+    return responderErrorCosechas(res, error, "GET /api/boletas-cosecha/export");
+  }
+});
 
 router.get("/", authenticateToken, soloCosechas, async (req: AuthRequest, res) => {
   try {
