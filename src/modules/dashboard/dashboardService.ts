@@ -544,32 +544,18 @@ async function dashboardBodega(
 async function dashboardCosechas(
   v: Ventana
 ): Promise<Omit<DashboardResponse, "modulo" | "generadoEn">> {
-  const [cosechas, lotesAbiertos, boletasPendientes, boletasConCosecha] = await Promise.all([
+  const [cosechas, lotesAbiertos] = await Promise.all([
     prisma.cosecha.findMany({
-      where: {
-        fecha: { gte: v.inicioPrevio, lt: v.fin },
-        boleta_cosecha: { is: { estado: { not: "ANULADA" } } },
-      },
+      where: { fecha: { gte: v.inicioPrevio, lt: v.fin } },
       select: {
+        loteid: true,
         fecha: true,
         libras_campo: true,
         libras_rechazo: true,
         libras_vendidas: true,
-        ciclo_lote: {
-          select: {
-            loteid: true,
-            areametroslineales: true,
-            lote: { select: { codigo: true, areametroslineales: true } },
-          },
-        },
+        lote: { select: { codigo: true, areametroslineales: true } },
         boleta_cosecha: {
-          select: {
-            id: true,
-            numero_boleta: true,
-            libras: true,
-            libras_vendidas: true,
-            empacadora: { select: { nombre: true } },
-          },
+          select: { numero_boleta: true, libras: true, empacadora: { select: { nombre: true } } },
         },
       },
     }),
@@ -588,18 +574,6 @@ async function dashboardCosechas(
         },
       },
     }),
-    prisma.boleta_cosecha.count({ where: { estado: "PENDIENTE" } }),
-    prisma.boleta_cosecha.findMany({
-      where: {
-        estado: { not: "ANULADA" },
-        cosecha: { some: { fecha: { gte: v.inicio, lt: v.fin } } },
-      },
-      select: {
-        libras: true,
-        libras_vendidas: true,
-        cosecha: { select: { libras_vendidas: true } },
-      },
-    }),
   ]);
 
   const campo = agruparPorDia(cosechas, (c) => c.fecha, (c) => num(c.libras_campo), v);
@@ -614,15 +588,14 @@ async function dashboardCosechas(
   const aprovechamientoPct = porcentaje(vendidas.total, campo.total);
 
   // Rendimiento: libras de campo / metros lineales de los lotes cosechados
-  const area = (c: (typeof cosechas)[number]) =>
-    num(c.ciclo_lote.areametroslineales ?? c.ciclo_lote.lote.areametroslineales);
+  const area = (c: (typeof cosechas)[number]) => num(c.lote?.areametroslineales);
   const rendimientoDe = (items: typeof cosechas) => {
     const lotes = new Map<string, number>();
     let libras = 0;
     for (const c of items) {
       const a = area(c);
       if (a > 0) {
-        lotes.set(c.ciclo_lote.loteid, a);
+        lotes.set(c.loteid, a);
         libras += num(c.libras_campo);
       }
     }
@@ -687,7 +660,7 @@ async function dashboardCosechas(
   // Top 8 lotes por libras de campo en la ventana
   const porLote = new Map<string, number>();
   for (const c of enPeriodo) {
-    const codigo = c.ciclo_lote.lote.codigo || c.ciclo_lote.loteid;
+    const codigo = c.lote?.codigo ?? c.loteid;
     porLote.set(codigo, (porLote.get(codigo) ?? 0) + num(c.libras_campo));
   }
   const topLotes = [...porLote.entries()]
@@ -695,15 +668,11 @@ async function dashboardCosechas(
     .slice(0, 8);
 
   const porEmpacadora = new Map<string, number>();
-  const boletasEmpacadoraContadas = new Set<string>();
   for (const c of enPeriodo) {
-    if (boletasEmpacadoraContadas.has(c.boleta_cosecha.id)) continue;
-    boletasEmpacadoraContadas.add(c.boleta_cosecha.id);
-    const nombre = c.boleta_cosecha.empacadora?.nombre ?? "Sin empacadora";
-    porEmpacadora.set(
-      nombre,
-      (porEmpacadora.get(nombre) ?? 0) + num(c.boleta_cosecha.libras),
-    );
+    for (const b of c.boleta_cosecha) {
+      const nombre = b.empacadora?.nombre ?? "Sin empacadora";
+      porEmpacadora.set(nombre, (porEmpacadora.get(nombre) ?? 0) + num(b.libras));
+    }
   }
 
   const graficas: Grafica[] = [
@@ -742,9 +711,10 @@ async function dashboardCosechas(
     },
   ];
 
-  const boletasHoy = new Set(
-    (porDia.get(v.keys[v.keys.length - 1]) ?? []).map((c) => c.boleta_cosecha.id),
-  ).size;
+  const boletasHoy = (porDia.get(v.keys[v.keys.length - 1]) ?? []).reduce(
+    (acc, c) => acc + c.boleta_cosecha.length,
+    0
+  );
 
   const resumenDia: ResumenItem[] = [
     { id: "campo-hoy", label: "Libras de campo hoy", value: hoy(campo), total: null, formato: "libras" },
@@ -754,11 +724,11 @@ async function dashboardCosechas(
   ];
 
   // --- Alertas ---
-  const lotesConCosecha = new Set(enPeriodo.map((c) => c.ciclo_lote.loteid));
+  const lotesConCosecha = new Set(enPeriodo.map((c) => c.loteid));
   const sinCosecha = lotesAbiertos.filter((l) => !lotesConCosecha.has(l.id)).length;
 
   const sinBoleta = enPeriodo.filter(
-    (c) => !c.boleta_cosecha.numero_boleta
+    (c) => !c.boleta_cosecha.some((b) => b.numero_boleta && b.numero_boleta.trim() !== "")
   ).length;
 
   const idsAbiertos = lotesAbiertos.map((l) => l.id);
@@ -783,17 +753,11 @@ async function dashboardCosechas(
 
   const sinArea = lotesAbiertos.filter((l) => num(l.areametroslineales) <= 0).length;
 
-  // Compara las libras vendidas del desglose completo con el total declarado en la boleta.
-  const descuadradas = boletasConCosecha.filter((boleta) => {
-    const tieneVendidas = boleta.libras_vendidas !== null ||
-      boleta.cosecha.some((cosecha) => cosecha.libras_vendidas !== null);
-    if (!tieneVendidas) return false;
-    const librasDesglosadas = boleta.cosecha.reduce(
-      (total, cosecha) => total + num(cosecha.libras_vendidas),
-      0,
-    );
-    const librasDeclaradas = num(boleta.libras_vendidas ?? boleta.libras);
-    return Math.abs(librasDesglosadas - librasDeclaradas) > 0.5;
+  // Vendidas registradas que no cuadran con la suma de sus boletas (tolerancia 0.5 lb)
+  const descuadradas = enPeriodo.filter((c) => {
+    if (c.libras_vendidas == null) return false;
+    const enBoletas = c.boleta_cosecha.reduce((acc, b) => acc + num(b.libras), 0);
+    return Math.abs(num(c.libras_vendidas) - enBoletas) > 0.5;
   }).length;
 
   const alertas: Alerta[] = [
@@ -817,7 +781,7 @@ async function dashboardCosechas(
       id: "vendidas-descuadradas",
       nivel: descuadradas > 0 ? "warning" : "info",
       titulo: "Vendidas no coinciden con boletas",
-      descripcion: "Boletas cuyas libras vendidas difieren del desglose de cosechas",
+      descripcion: "Cosechas cuyas libras vendidas difieren de la suma de sus boletas",
       cantidad: descuadradas,
       ruta: "/cosechas/registro",
     },
@@ -835,14 +799,6 @@ async function dashboardCosechas(
       titulo: "Lotes sin metros lineales",
       descripcion: "No se puede calcular el rendimiento de estos lotes",
       cantidad: sinArea,
-      ruta: "/cosechas/registro",
-    },
-    {
-      id: "boletas-pendientes",
-      nivel: boletasPendientes > 0 ? "warning" : "info",
-      titulo: "Boletas pendientes de desglose",
-      descripcion: "Boletas que todavía tienen libras pendientes de asignar",
-      cantidad: boletasPendientes,
       ruta: "/cosechas/registro",
     },
   ];

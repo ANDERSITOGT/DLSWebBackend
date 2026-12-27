@@ -1,87 +1,117 @@
-import { Prisma } from "@prisma/client";
 import prisma from "../../core/prisma";
-import { boletasCosechaService, CrearDesgloseInput } from "./boletasCosechaService";
+import { parsearFechaNegocio } from "../../core/tiempo";
+import { resolverCicloLote } from "../../core/ciclosLote";
 
-export type CrearCosechaInput = CrearDesgloseInput & {
-  boletaCosechaId: string;
+export type BoletaCosechaInput = {
+  empacadoraId: string;
+  numero_boleta?: string | null;
+  libras: number;
+  fecha_envio?: string | Date;
 };
 
-export type FiltrosCosecha = {
-  boletaCosechaId?: string;
-  cicloLoteId?: string;
-  loteId?: string;
-  fincaId?: string;
-  cultivoId?: string;
-  fechaInicio?: Date;
-  fechaFin?: Date;
+export type CrearCosechaInput = {
+  loteId: string;
+  cicloLoteId?: string | null;
+  fecha: string | Date;
+  libras_campo: number;
+  libras_rechazo?: number | null;
+  libras_vendidas?: number | null;
+  observaciones?: string | null;
+  empacadoraId?: string;
+  numero_boleta?: string | null;
+  boletas?: BoletaCosechaInput[];
 };
+
+function obtenerBoletas(data: CrearCosechaInput): BoletaCosechaInput[] {
+  if (data.boletas) return data.boletas;
+  if (!data.empacadoraId) return [];
+
+  return [
+    {
+      empacadoraId: data.empacadoraId,
+      numero_boleta: data.numero_boleta,
+      libras: data.libras_vendidas ?? 0,
+      fecha_envio: data.fecha,
+    },
+  ];
+}
 
 export const cosechasService = {
-  crearCosecha(data: CrearCosechaInput, userId: string) {
-    return boletasCosechaService.crearDesglose(data.boletaCosechaId, data, userId);
-  },
+  async crearCosecha(data: CrearCosechaInput, userId: string) {
+    const boletas = obtenerBoletas(data);
 
-  async getListadoCosechas(filtros: FiltrosCosecha = {}) {
-    const where: Prisma.cosechaWhereInput = {};
-    if (filtros.boletaCosechaId) where.boleta_cosechaid = filtros.boletaCosechaId;
-    if (filtros.fechaInicio || filtros.fechaFin) {
-      where.fecha = {
-        ...(filtros.fechaInicio ? { gte: filtros.fechaInicio } : {}),
-        ...(filtros.fechaFin ? { lte: filtros.fechaFin } : {}),
-      };
-    }
+    return prisma.$transaction(async (tx) => {
+      const ciclo = await resolverCicloLote(tx, {
+        loteId: data.loteId,
+        cicloLoteId: data.cicloLoteId,
+        exigirAbierto: !data.cicloLoteId,
+      });
 
-    const cicloWhere: Prisma.ciclo_loteWhereInput = {};
-    if (filtros.cicloLoteId) cicloWhere.id = filtros.cicloLoteId;
-    if (filtros.loteId) cicloWhere.loteid = filtros.loteId;
-    if (filtros.cultivoId) cicloWhere.cultivoid = filtros.cultivoId;
-    if (filtros.fincaId) {
-      cicloWhere.lote = { is: { finca: { is: { id: filtros.fincaId } } } };
-    }
-
-    if (Object.keys(cicloWhere).length > 0) {
-      where.ciclo_lote = { is: cicloWhere };
-    }
-
-    const cosechas = await prisma.cosecha.findMany({
-      where,
-      orderBy: [{ fecha: "desc" }, { createdat: "desc" }],
-      include: {
-        boleta_cosecha: {
-          select: {
-            id: true,
-            numero_boleta: true,
-            fecha_envio: true,
-            estado: true,
-            libras: true,
-            empacadora: { select: { id: true, nombre: true } },
+      const cosecha = await tx.cosecha.create({
+        data: {
+          loteid: data.loteId,
+          ciclo_loteid: ciclo?.id ?? null,
+          // Fecha pura de calendario: se fija a mediodía GT para que el
+          // dashboard de cosechas la agrupe en el día correcto.
+          fecha: parsearFechaNegocio(data.fecha, false),
+          libras_campo: data.libras_campo,
+          libras_rechazo: data.libras_rechazo ?? null,
+          libras_vendidas: data.libras_vendidas ?? null,
+          observaciones: data.observaciones ?? null,
+          creadorid: userId,
+          boleta_cosecha: boletas.length
+            ? {
+                create: boletas.map((boleta) => ({
+                  empacadoraid: boleta.empacadoraId,
+                  numero_boleta: boleta.numero_boleta ?? null,
+                  libras: boleta.libras,
+                  fecha_envio: parsearFechaNegocio(boleta.fecha_envio ?? data.fecha, false),
+                })),
+              }
+            : undefined,
+        },
+        include: {
+          lote: { select: { id: true, codigo: true, activo: true } },
+          ciclo_lote: { select: { id: true, codigo: true, estado: true } },
+          boleta_cosecha: {
+            include: { empacadora: true },
           },
         },
-        ciclo_lote: {
-          select: {
-            id: true,
-            codigo: true,
-            estado: true,
-            lote: {
-              select: {
-                id: true,
-                codigo: true,
-                finca: { select: { id: true, nombre: true } },
-              },
-            },
-            cultivo: { select: { id: true, nombre: true, variedad: true } },
+      });
+
+      return {
+        ...cosecha,
+        cicloLoteId: cosecha.ciclo_lote?.id ?? null,
+        cicloCodigo: cosecha.ciclo_lote?.codigo ?? null,
+        cicloEstado: cosecha.ciclo_lote?.estado ?? null,
+        activo: cosecha.lote.activo,
+      };
+    });
+  },
+
+  async getListadoCosechas() {
+    const cosechas = await prisma.cosecha.findMany({
+      orderBy: { fecha: "desc" },
+      include: {
+        lote: {
+          include: {
+            finca: true,
+            cultivo: true,
           },
+        },
+        ciclo_lote: { select: { id: true, codigo: true, estado: true } },
+        boleta_cosecha: {
+          include: { empacadora: true },
         },
       },
     });
 
     return cosechas.map((cosecha) => ({
       ...cosecha,
-      cicloLoteId: cosecha.ciclo_lote.id,
-      cicloCodigo: cosecha.ciclo_lote.codigo,
-      cicloEstado: cosecha.ciclo_lote.estado,
-      lote: cosecha.ciclo_lote.lote,
-      cultivo: cosecha.ciclo_lote.cultivo,
+      cicloLoteId: cosecha.ciclo_lote?.id ?? null,
+      cicloCodigo: cosecha.ciclo_lote?.codigo ?? null,
+      cicloEstado: cosecha.ciclo_lote?.estado ?? null,
+      activo: cosecha.lote.activo,
     }));
   },
 };

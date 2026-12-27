@@ -17,7 +17,6 @@ import ciclosLoteRouter from "./modules/agricultura/ciclosLote";
 import fincasRouter from "./modules/agricultura/fincas";
 import edicionCriticaRouter from "./modules/admin/edicionCritica";
 import cosechasRouter from "./modules/agricultura/cosechas";
-import boletasCosechaRouter from "./modules/agricultura/boletasCosecha";
 import dashboardRouter from "./modules/dashboard/dashboard";
 import { authenticateToken } from "./core/middlewares/auth";
 import prisma from "./core/prisma";
@@ -55,7 +54,6 @@ app.use("/api/lotes", ciclosLoteRouter);
 app.use("/api/lotes", lotesRouter);
 app.use("/api/fincas", fincasRouter);
 app.use("/api/cosechas", cosechasRouter);
-app.use("/api/boletas-cosecha", boletasCosechaRouter);
 app.use("/api/edicion-critica", edicionCriticaRouter);
 
 

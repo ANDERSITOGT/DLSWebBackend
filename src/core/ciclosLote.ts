@@ -1,5 +1,4 @@
 import type { Prisma } from "@prisma/client";
-import { sumarDiasCalendarioGT } from "./semanasCosecha";
 
 export class CicloLoteError extends Error {
   constructor(
@@ -23,15 +22,6 @@ export type CicloLoteResuelto = {
     activo: boolean;
   };
 };
-
-export function calcularFechaEstimadaCosecha(
-  fechasiembra: Date | null,
-  diasACosecha: number | null,
-  diasAtraso = 0,
-): Date | null {
-  if (!fechasiembra || diasACosecha === null) return null;
-  return sumarDiasCalendarioGT(fechasiembra, diasACosecha + diasAtraso);
-}
 
 export async function resolverCicloLote(
   tx: Prisma.TransactionClient,
