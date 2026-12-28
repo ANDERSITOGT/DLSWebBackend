@@ -13,6 +13,7 @@ import { boletasCosechaService, CrearDesgloseInput } from "./boletasCosechaServi
 import { soloCosechas } from "./cosechasAuth";
 import { CosechasError, responderErrorCosechas } from "./cosechasErrors";
 import { cosechasService, FiltrosCosecha, SortCosecha } from "./cosechasService";
+import { empacadorasService } from "./empacadorasService";
 import {
   leerBooleanoCosechas,
   leerFechaCosechas,
@@ -210,18 +211,74 @@ router.get("/cultivos", authenticateToken, async (_req: AuthRequest, res: Respon
   }
 });
 
-router.get("/empacadoras", authenticateToken, soloCosechas, async (_req: AuthRequest, res: Response) => {
+function validarEmpacadoraAlta(body: Record<string, unknown>): { nombre: string } {
+  const nombre = campo(body, "nombre", "nombre");
+  if (typeof nombre !== "string" || !nombre.trim()) {
+    throw new CosechasError("El nombre es obligatorio.", 400, "NOMBRE_REQUERIDO");
+  }
+  return { nombre };
+}
+
+function validarEmpacadoraEdicion(body: Record<string, unknown>): { nombre?: string; activo?: boolean } {
+  const input: { nombre?: string; activo?: boolean } = {};
+  if (Object.prototype.hasOwnProperty.call(body, "nombre")) {
+    const nombre = body.nombre;
+    if (typeof nombre !== "string" || !nombre.trim()) {
+      throw new CosechasError("El nombre es obligatorio.", 400, "NOMBRE_REQUERIDO");
+    }
+    input.nombre = nombre;
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "activo")) {
+    if (typeof body.activo !== "boolean") {
+      throw new CosechasError("activo debe ser booleano.", 400, "CAMPO_INVALIDO");
+    }
+    input.activo = body.activo;
+  }
+  if (input.nombre === undefined && input.activo === undefined) {
+    throw new CosechasError(
+      "Debe indicar al menos un campo válido (nombre o activo).",
+      400,
+      "CAMPO_REQUERIDO",
+    );
+  }
+  return input;
+}
+
+router.get("/empacadoras", authenticateToken, soloCosechas, async (req: AuthRequest, res: Response) => {
   try {
-    const empacadoras = await prisma.empacadora.findMany({
-      where: { activo: true },
-      orderBy: { nombre: "asc" },
-      select: { id: true, nombre: true },
-    });
+    const query = req.query as Record<string, unknown>;
+    const incluirInactivas = leerBooleanoCosechas(query, "incluirInactivas") ?? false;
+    const empacadoras = await empacadorasService.listar(incluirInactivas);
     return res.json(empacadoras);
   } catch (error) {
     return responderErrorCosechas(res, error, "GET /api/cosechas/empacadoras");
   }
 });
+
+router.post("/empacadoras", authenticateToken, soloCosechas, async (req: AuthRequest, res: Response) => {
+  try {
+    const input = validarEmpacadoraAlta((req.body ?? {}) as Record<string, unknown>);
+    const empacadora = await empacadorasService.crear(input);
+    return res.status(201).json({ ok: true, empacadora });
+  } catch (error) {
+    return responderErrorCosechas(res, error, "POST /api/cosechas/empacadoras");
+  }
+});
+
+router.patch(
+  "/empacadoras/:id",
+  authenticateToken,
+  soloCosechas,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const input = validarEmpacadoraEdicion((req.body ?? {}) as Record<string, unknown>);
+      const empacadora = await empacadorasService.actualizar(req.params.id, input);
+      return res.status(200).json({ ok: true, empacadora });
+    } catch (error) {
+      return responderErrorCosechas(res, error, "PATCH /api/cosechas/empacadoras/:id");
+    }
+  },
+);
 
 router.get("/export", authenticateToken, soloCosechas, async (req: AuthRequest, res: Response) => {
   try {

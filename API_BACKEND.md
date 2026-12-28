@@ -821,10 +821,26 @@ Un ciclo inexistente devuelve **404** `{ message, codigo: "CICLO_NO_ENCONTRADO" 
 |---|---|---|
 | POST | `/` | Body `{ boletaCosechaId, cicloLoteId, fecha?, librasCampo, librasRechazo?, librasVendidas?, observaciones? }`; respuesta `{ ok, cosecha, boleta, librasAsignadas, librasPendientes, totalCosechas }` (201). |
 | DELETE | `/:id` | Elimina un desglose y recalcula saldo/estado de la boleta. Respuesta `{ ok, boleta, librasAsignadas, librasPendientes, totalCosechas }`. |
-| GET | `/empacadoras` | Array de empacadoras activas: `[{ id, nombre }]`. |
+| GET | `/empacadoras` | Array de empacadoras activas ordenadas por `nombre ASC`: `[{ id, nombre }]`. Con `?incluirInactivas=true` devuelve todas (activas e inactivas) ordenadas por `nombre ASC` como `[{ id, nombre, activo, createdat, totalBoletas }]`. |
+| POST | `/empacadoras` | Body `{ nombre }`. Crea una empacadora con `activo: true`. Respuesta **201** `{ ok: true, empacadora: { id, nombre, activo, createdat } }`. |
+| PATCH | `/empacadoras/:id` | Body opcional `{ nombre?, activo? }` (exige al menos un campo válido; `activo` booleano). Renombra y/o activa/desactiva (no hay `DELETE` físico). Respuesta **200** `{ ok: true, empacadora: { id, nombre, activo, createdat } }`. |
 | GET | `/cultivos` | Array de cultivos: `[{ id, nombre, variedad, dias_a_cosecha, tipo_cosecha, curva_semanal }]`. |
 
 Las respuestas de error de estos endpoints usan `{ message, codigo }`. Los filtros inválidos devuelven **400** (`PAGINACION_INVALIDA`, `ORDEN_INVALIDO`, `FILTRO_INVALIDO`, `FECHA_INVALIDA`, `RANGO_FECHAS_INVALIDO`, `RANGO_LIBRAS_INVALIDO` o código específico de enum); la falta de acceso por rol devuelve **403**. Exportaciones CSV citan campos según RFC 4180 y neutralizan valores de texto que empiecen con `=`, `+`, `-` o `@`.
+
+### Empacadoras (CRUD administrativo)
+
+Todas las rutas `/empacadoras*` exigen `authenticateToken` + `soloCosechas` (`ADMIN`, `COSECHA`).
+
+- **Normalización:** `nombre` se normaliza con `.trim()`. Si queda vacío (o no es texto) → **400** `NOMBRE_REQUERIDO`; máximo **120** caracteres (excedido → **400** `NOMBRE_REQUERIDO`).
+- **Duplicados:** se validan en código (case-insensitive, `findFirst` con `nombre equals mode: insensitive`, excluyendo el propio `id` al editar y dentro de una transacción serializable) → **409** `EMPACADORA_DUPLICADA`.
+- **Sin `DELETE` físico:** se desactiva/reactiva cambiando `activo` vía `PATCH`.
+
+| Query / Campo | Detalle |
+|---|---|
+| `incluirInactivas` | boolean (`true`/`false`, default `false`), solo en `GET /empacadoras`. `false` → `[{ id, nombre }]` (solo activas); `true` → `[{ id, nombre, activo, createdat, totalBoletas }]` (todas). |
+
+Códigos de error de empacadoras: **400** `NOMBRE_REQUERIDO`, **400** `CAMPO_REQUERIDO` (`PATCH` sin campos), **400** `CAMPO_INVALIDO` (`activo` no booleano), **400** `FILTRO_INVALIDO` (`incluirInactivas` inválido), **404** `EMPACADORA_NO_ENCONTRADA`, **409** `EMPACADORA_DUPLICADA`.
 
 ---
 
@@ -860,7 +876,7 @@ Todo lo demás requiere `Authorization: Bearer <token>`.
 2. **Catálogos para selects** (recomendado):
    - Bodegas: `GET /api/inventario/bodegas` 🔒 → **array plano** `[{ id, nombre }]`. ⚠️ **Ya no existe** `/api/catalogos/bodegas`.
    - Fincas+lotes: `GET /api/fincas/fincas-lotes` 🔒 → **array plano**. ⚠️ **Ya no existe** `/api/catalogos/fincas-lotes`.
-   - Empacadoras: `GET /api/cosechas/empacadoras` 🔒 (ADMIN/COSECHA) → array plano.
+   - Empacadoras: `GET /api/cosechas/empacadoras` 🔒 (ADMIN/COSECHA) → array plano (`?incluirInactivas=true` para administrarlas; `POST`/`PATCH /:id` disponibles).
    - Cultivos: `GET /api/cosechas/cultivos` 🔒 → array plano.
    - Proveedores: `GET /api/proveedores/catalogo` → array plano.
    - Categorías: `GET /api/productos/categorias` → array plano.
