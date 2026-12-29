@@ -219,29 +219,23 @@ function validarEmpacadoraAlta(body: Record<string, unknown>): { nombre: string 
   return { nombre };
 }
 
-function validarEmpacadoraEdicion(body: Record<string, unknown>): { nombre?: string; activo?: boolean } {
-  const input: { nombre?: string; activo?: boolean } = {};
-  if (Object.prototype.hasOwnProperty.call(body, "nombre")) {
-    const nombre = body.nombre;
-    if (typeof nombre !== "string" || !nombre.trim()) {
-      throw new CosechasError("El nombre es obligatorio.", 400, "NOMBRE_REQUERIDO");
-    }
-    input.nombre = nombre;
-  }
-  if (Object.prototype.hasOwnProperty.call(body, "activo")) {
-    if (typeof body.activo !== "boolean") {
-      throw new CosechasError("activo debe ser booleano.", 400, "CAMPO_INVALIDO");
-    }
-    input.activo = body.activo;
-  }
-  if (input.nombre === undefined && input.activo === undefined) {
+/**
+ * La edición administrativa de empacadoras solo permite cambiar `activo`.
+ * El campo `nombre` es inmutable: si viene en el body (distinto de `undefined`)
+ * se rechaza con 400 EMPACADORA_NOMBRE_INMUTABLE.
+ */
+function validarEmpacadoraEdicion(body: Record<string, unknown>): { activo: boolean } {
+  if (Object.prototype.hasOwnProperty.call(body, "nombre") && body.nombre !== undefined) {
     throw new CosechasError(
-      "Debe indicar al menos un campo válido (nombre o activo).",
+      "El nombre de la empacadora no se puede modificar.",
       400,
-      "CAMPO_REQUERIDO",
+      "EMPACADORA_NOMBRE_INMUTABLE",
     );
   }
-  return input;
+  if (typeof body.activo !== "boolean") {
+    throw new CosechasError("activo es obligatorio y debe ser booleano.", 400, "CAMPO_INVALIDO");
+  }
+  return { activo: body.activo };
 }
 
 router.get("/empacadoras", authenticateToken, soloCosechas, async (req: AuthRequest, res: Response) => {

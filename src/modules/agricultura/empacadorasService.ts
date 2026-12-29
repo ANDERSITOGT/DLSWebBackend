@@ -22,8 +22,7 @@ export type CrearEmpacadoraInput = {
 };
 
 export type EditarEmpacadoraInput = {
-  nombre?: string;
-  activo?: boolean;
+  activo: boolean;
 };
 
 function normalizarNombre(value: unknown): string {
@@ -122,9 +121,11 @@ export const empacadorasService = {
     );
   },
 
+  /**
+   * La edición de empacadoras solo permite cambiar `activo`: el nombre es
+   * inmutable (ver validarEmpacadoraEdicion en cosechas.ts).
+   */
   async actualizar(id: string, input: EditarEmpacadoraInput): Promise<EmpacadoraDetalle> {
-    const nombre =
-      input.nombre === undefined ? undefined : normalizarNombre(input.nombre);
     return prisma.$transaction(
       async (tx) => {
         const existente = await tx.empacadora.findUnique({
@@ -135,21 +136,9 @@ export const empacadorasService = {
           throw new CosechasError("Empacadora no encontrada.", 404, "EMPACADORA_NO_ENCONTRADA");
         }
 
-        if (nombre !== undefined && (await existeNombreDuplicado(tx, nombre, id))) {
-          throw new CosechasError(
-            "Ya existe una empacadora con ese nombre.",
-            409,
-            "EMPACADORA_DUPLICADA",
-          );
-        }
-
-        const data: Prisma.empacadoraUpdateInput = {};
-        if (nombre !== undefined) data.nombre = nombre;
-        if (input.activo !== undefined) data.activo = input.activo;
-
         const actualizada = await tx.empacadora.update({
           where: { id },
-          data,
+          data: { activo: input.activo },
         });
         return aDetalle(actualizada);
       },
