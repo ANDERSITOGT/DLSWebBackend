@@ -3,7 +3,7 @@
 Backend de inventarios agrícola (Node + Express + TypeScript + Prisma/PostgreSQL). Solo API, sin frontend.
 
 - **Base URL:** `http://localhost:3001` (o `PORT` en producción). Prefijo `/api`.
-- **Formato:** JSON (`Content-Type: application/json`). CORS abierto (`*`).
+- **Formato:** JSON (`Content-Type: application/json`). CORS **abierto (`*`)** por defecto; si se define la variable de entorno `CORS_ORIGIN` (lista de orígenes separada por comas), solo se permiten esos orígenes.
 - **Auth:** `POST /api/auth/login` devuelve un JWT (expira en **150 días**). Enviarlo en `Authorization: Bearer <token>`.
 - **Roles:** `ADMIN`, `BODEGUERO`, `SOLICITANTE`, `VISOR`, `COSECHA`.
 - **Errores:** `{ "message": "..." }` con 400/401/403/404/500.
@@ -356,7 +356,7 @@ Notas del POST:
 
 | Método | Ruta | Auth / Rol | Body | Descripción | Respuesta |
 |---|---|---|---|---|---|
-| POST | `/escanear` | 🔒 ADMIN/BODEGUERO | `multipart/form-data` (ver §4.1) | OCR de factura (tesseract.js `spa+eng`). | `200 { ok, escaneo }` |
+| POST | `/escanear` | 🔒 ADMIN/BODEGUERO | `multipart/form-data` (ver §4.1) | OCR de factura (OpenAI Vision `gpt-4o-mini` como motor principal, con respaldo automático a tesseract.js `spa+eng`). | `200 { ok, escaneo }` |
 | POST | `/ingreso` | 🔒 **ADMIN / BODEGUERO** | ver §4.2 | Ingreso de mercadería (recalcula `producto.precioref` por **CPP**). | `201 { ok, documento, message }` |
 | POST | `/ajuste` | 🔒 ADMIN/BODEGUERO | `{ productoId, cantidad, tipo?, bodegaId?, loteId?, cicloLoteId?, notas? }` | Ajuste **bidireccional**: `SALIDA`/`FALTANTE` resta (cantidad negativa) y `ENTRADA`/`SOBRANTE` suma. Congela `precioref`/`costounit` del producto. | `{ ok, documento }` |
 | POST | `/devolucion-proveedor` | 🔒 ADMIN/BODEGUERO | `{ proveedorId, bodegaId, items: [{ productoId, cantidad, notas? }], notas }` | Devolución a proveedor (congela `precioref`/`costounit`). | `{ ok, documento }` |
@@ -448,10 +448,12 @@ cppNuevo = ((stockPrevio * cppActual) + (cantidadEntrada * costounit))
 
 **Implementado** en `src/modules/movimientos/`:
 - `movimientos.ts` → ruta, subida con `multer` (`memoryStorage()`, 10 MB) y guard de rol.
-- `ocrService.ts` → extracción con `tesseract.js` (`spa+eng`), parser GT/FEL y match contra BD.
+- `ocrService.ts` → extracción con **OpenAI Vision** (motor principal) y `tesseract.js` (respaldo), parser GT/FEL y match contra BD.
 
-**Motor OCR:** `tesseract.js` v7 con idiomas `spa+eng`, ejecutado en memoria (no se escribe nada a disco).
-La primera petición descarga y compila el modelo de idioma (~1–3 s); las siguientes reutilizan la caché local.
+**Motor OCR (estrategia en `escanearFactura`):**
+1. **OpenAI Vision (`gpt-4o-mini`) como motor principal** si `OPENAI_API_KEY` está configurada. Modelo configurable vía `OPENAI_MODEL` (default `gpt-4o-mini`); timeout 45 s; usa `response_format: json_schema` (`strict: true`). Opcionalmente reescala la imagen a 1280 px si `sharp` está instalado.
+2. Si la clave falta o la llamada falla (red/HTTP/JSON/timeout), **cae automáticamente a `tesseract.js`** (`spa+eng`, pool persistente de 2 workers, timeout 30 s) sin romper el endpoint.
+En ambos caminos el resultado se cruza contra PostgreSQL con las mismas funciones (`resolverProveedor`, `mapearItem`), por lo que el DTO devuelto es idéntico. El campo `motor` indica cuál respondió: `"openai-vision"` o `"tesseract.js"`.
 
 **Request** — `multipart/form-data` 🔒 ADMIN/BODEGUERO
 
@@ -461,8 +463,8 @@ La primera petición descarga y compila el modelo de idioma (~1–3 s); las sigu
 | `documento` | file | no | **Alias legacy** de `archivo` (compatibilidad temporal). Si llegan ambos, se usa `archivo`. |
 | `proveedorId` | string (uuid) | no | Si se envía, el OCR se contrasta contra los datos del proveedor. |
 
-> ⚠️ **PDF no soportado.** El contrato anterior listaba `application/pdf`; tesseract.js solo procesa
-> mapas de bits. Los PDF se rechazan con `400 ARCHIVO_INVALIDO`. Si se necesita PDF, hay que
+> ⚠️ **PDF no soportado.** El contrato anterior listaba `application/pdf`; tanto OpenAI Vision como
+> tesseract.js solo procesan mapas de bits. Los PDF se rechazan con `400 ARCHIVO_INVALIDO`. Si se necesita PDF, hay que
 > rasterizarlo en el cliente (canvas) o agregar `pdf2pic`/`pdftoppm` en el servidor.
 
 **Respuesta — `200`**
@@ -472,7 +474,7 @@ La primera petición descarga y compila el modelo de idioma (~1–3 s); las sigu
   ok: true,
   escaneo: {
     confianza: number,          // 0..1 — confianza global del OCR
-    motor: string,              // p.ej. "tesseract", "google-vision", "mock"
+    motor: string,              // "openai-vision" (principal) | "tesseract.js" (respaldo)
     textoCrudo: string,         // texto completo detectado (para fallback manual)
 
     comprobante: {
