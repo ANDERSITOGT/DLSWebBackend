@@ -749,12 +749,13 @@ Todas las rutas requieren `authenticateToken` + `soloCosechas` (`ADMIN`, `COSECH
 | `sortBy` | enum | `fechaEnvio` (default), `numeroBoleta`, `empacadora`, `estado`, `libras`, `librasRechazo`, `librasVendidas`, `createdat` |
 | `sortDir` | enum | `desc` (default), `asc` |
 | `page`, `limit` | entero | `page` default `1`; `limit` default `20`, rango `1..100` |
+| `mesResumen` | `YYYY-MM` | Mes del resumen mensual; si se omite usa el mes calendario actual en `America/Guatemala`. Un valor inválido devuelve **400** `FILTRO_INVALIDO`. Solo aplica al listado. |
 
-Los filtros se combinan con `AND`. El listado se ordena con un segundo criterio fijo (`id DESC`) para mantener páginas estables. `resumen` se calcula sobre todas las boletas coincidentes, antes de paginar.
+Los filtros se combinan con `AND`. El listado se ordena con un segundo criterio fijo (`id DESC`) para mantener páginas estables. `resumen` se calcula sobre todas las boletas coincidentes, antes de paginar. `resumenMensual` se calcula independientemente de los filtros y la paginación sobre `fecha_envio` en el mes completo de Guatemala, excluyendo boletas `ANULADA`.
 
 | Método | Ruta | Descripción |
 |---|---|---|
-| GET | `/` | Devuelve `{ ok, page, limit, total, totalPages, resumen, boletas }`. Cada fila contiene las columnas de cabecera de `boleta_cosecha`, `empacadora: { id, nombre }`, `empacadoraNombre`, `librasAsignadas`, `librasPendientes`, `totalCosechas` y `librasFiltradas`. Esta última es `null` sin filtro de finca/lote/ciclo/cultivo; si hay filtro, suma solo los desgloses que cumplen el filtro, sin cambiar `boletas[].libras`. |
+| GET | `/` | Devuelve `{ ok, page, limit, total, totalPages, resumen, resumenMensual, boletas }`. Cada fila contiene las columnas de cabecera de `boleta_cosecha`, `empacadora: { id, nombre }`, `empacadoraNombre`, `librasAsignadas`, `librasPendientes`, `totalCosechas`, `librasFiltradas`, `cultivos`, `cultivoNombre` y `variedadNombre`. `cultivos` contiene los cultivos deduplicados `{ id, nombre, variedad }` de sus desgloses. `cultivoNombre` es el nombre común, `"Varios"` si hay más de un cultivo o `null` si no hay desgloses; `variedadNombre` es la variedad común, `"Varias"` si hay más de una, o `null` si no hay desglose/variedad común. `librasFiltradas` es `null` sin filtro de finca/lote/ciclo/cultivo; si hay filtro, suma solo los desgloses que cumplen el filtro, sin cambiar `boletas[].libras`. |
 | GET | `/export` | Mismos filtros y orden que `/`, sin paginación. CSV UTF-8 con BOM y nombre `boletas_cosecha.csv`. Columnas: `id`, `empacadora_id`, `empacadora_nombre`, `numero_boleta`, `numero_envio`, `codigo_trazabilidad`, `estado`, `fecha_envio`, `libras`, `libras_asignadas`, `libras_pendientes`, `libras_rechazo`, `libras_vendidas`, `total_cosechas`, `libras_filtradas`, `observaciones`. |
 | GET | `/:id` | `{ ok, boleta }`: cabecera, empacadora, creador, desgloses, ciclo/lote/finca/cultivo y saldo total. |
 | POST | `/` | Body `{ empacadoraId, numeroBoleta?, numeroEnvio?, fechaEnvio, libras, librasRechazo?, librasVendidas?, motivoRechazo?, observaciones?, codigoTrazabilidad? }`. Crea `PENDIENTE`; también acepta sus equivalentes snake_case (`empacadoraid`, `numero_boleta`, `numero_envio`, `fecha_envio`, `libras_rechazo`, `libras_vendidas`, `motivo_rechazo`, `codigo_trazabilidad`). Devuelve `{ ok, boleta }` (201). |
@@ -764,6 +765,8 @@ Los filtros se combinan con `AND`. El listado se ordena con un segundo criterio 
 | DELETE | `/:id/cosechas/:cosechaId` | Elimina un desglose y recalcula saldo/estado. |
 
 `resumen` tiene exactamente estas claves: `{ totalBoletas, totalLibras, totalLibrasAsignadas, totalLibrasPendientes, totalLibrasRechazo, totalLibrasVendidas, boletasPendientes, totalLibrasFiltradas }`. `totalLibrasFiltradas` es `null` sin filtro de finca/lote/ciclo/cultivo.
+
+`resumenMensual` tiene exactamente estas claves: `{ mes, inicio, fin, totalBoletas, totalLibras, totalLibrasPendientes, totalLibrasRechazo }`. `mes` es `YYYY-MM`; `inicio` y `fin` son los límites inclusivos `YYYY-MM-DD` del mes en Guatemala. Libras pendientes son las libras de cabecera menos las libras asignadas; libras de rechazo suma `libras_rechazo` de cabecera. Los totales numéricos valen `0` si el mes no tiene boletas.
 
 Errores de negocio: número activo duplicado en la misma empacadora **409** `BOLETA_DUPLICADA`; saldo excedido **409** `BOLETA_SALDO_EXCEDIDO`; libras de cabecera inferiores a las asignadas **409** `BOLETA_LIBRAS_MENOR_A_ASIGNADO`; boleta `LIQUIDADA` o `ANULADA` no editable **409** `BOLETA_LIQUIDADA` / `BOLETA_ANULADA`; anulación con desgloses **409** `BOLETA_CON_COSECHAS`; motivo vacío **400** `MOTIVO_ANULACION_REQUERIDO`. Referencias inexistentes devuelven **404** con `BOLETA_NO_ENCONTRADA`, `COSECHA_NO_ENCONTRADA` o `CICLO_NO_ENCONTRADO`.
 

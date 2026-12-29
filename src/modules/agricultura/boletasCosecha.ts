@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { parsearFechaNegocioOpcional } from "../../core/tiempo";
+import { claveDiaGT, parsearFechaNegocioOpcional } from "../../core/tiempo";
 import { authenticateToken, AuthRequest } from "../../core/middlewares/auth";
 import { serializarCsv } from "../../core/csv";
 import { CosechasError, responderErrorCosechas } from "./cosechasErrors";
@@ -124,6 +124,19 @@ function leerFiltros(req: AuthRequest): FiltrosBoletaCosecha {
     lbsMax,
     q: leerTextoCosechas(query, "q"),
   };
+}
+
+function leerMesResumen(req: AuthRequest): string {
+  const valor = (req.query as Record<string, unknown>).mesResumen;
+  if (valor === undefined) return claveDiaGT(new Date()).slice(0, 7);
+  if (typeof valor !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/.test(valor)) {
+    throw new CosechasError(
+      "El filtro mesResumen debe tener formato YYYY-MM.",
+      400,
+      "FILTRO_INVALIDO",
+    );
+  }
+  return valor;
 }
 
 function validarAltaBoleta(body: Record<string, unknown>): CrearBoletaCosechaInput {
@@ -258,7 +271,7 @@ router.get("/export", authenticateToken, soloCosechas, async (req: AuthRequest, 
 
 router.get("/", authenticateToken, soloCosechas, async (req: AuthRequest, res) => {
   try {
-    const listado = await boletasCosechaService.listar(leerFiltros(req));
+    const listado = await boletasCosechaService.listar(leerFiltros(req), leerMesResumen(req));
     return res.json({ ok: true, ...listado });
   } catch (error) {
     return responderErrorCosechas(res, error, "GET /api/boletas-cosecha");

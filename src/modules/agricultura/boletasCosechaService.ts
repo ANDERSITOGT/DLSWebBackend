@@ -1,6 +1,10 @@
 import { Prisma } from "@prisma/client";
 import prisma from "../../core/prisma";
-import { parsearFechaNegocio } from "../../core/tiempo";
+import {
+  MS_POR_DIA,
+  OFFSET_GT_MS,
+  parsearFechaNegocio,
+} from "../../core/tiempo";
 import { CosechasError } from "./cosechasErrors";
 
 export type CrearBoletaCosechaInput = {
@@ -83,6 +87,33 @@ function numero(value: Prisma.Decimal): number {
 
 function numeroNullable(value: Prisma.Decimal | null): number | null {
   return value === null ? null : numero(value);
+}
+
+type PeriodoResumenMensual = {
+  mes: string;
+  inicio: string;
+  fin: string;
+  inicioUTC: Date;
+  finUTC: Date;
+};
+
+function periodoResumenMensual(mes: string): PeriodoResumenMensual {
+  const [anio, numeroMes] = mes.split("-").map(Number);
+  const inicioCalendarioUTC = new Date(0);
+  inicioCalendarioUTC.setUTCHours(0, 0, 0, 0);
+  inicioCalendarioUTC.setUTCFullYear(anio, numeroMes - 1, 1);
+
+  const finCalendarioUTC = new Date(0);
+  finCalendarioUTC.setUTCHours(0, 0, 0, 0);
+  finCalendarioUTC.setUTCFullYear(anio, numeroMes, 1);
+
+  return {
+    mes,
+    inicio: `${mes}-01`,
+    fin: new Date(finCalendarioUTC.getTime() - MS_POR_DIA).toISOString().slice(0, 10),
+    inicioUTC: new Date(inicioCalendarioUTC.getTime() + OFFSET_GT_MS),
+    finUTC: new Date(finCalendarioUTC.getTime() + OFFSET_GT_MS),
+  };
 }
 
 function filtroCiclo(filtros: FiltrosBoletaCosecha): Prisma.ciclo_loteWhereInput {
@@ -196,11 +227,31 @@ function ordenBoletas(
   return [primary, { id: "desc" }];
 }
 
-async function consultarBoletas(filtros: FiltrosBoletaCosecha, paginar: boolean) {
+async function consultarBoletas(
+  filtros: FiltrosBoletaCosecha,
+  paginar: boolean,
+  mesResumen?: string,
+) {
   const where = whereBoletas(filtros);
   const cicloWhere = filtroCiclo(filtros);
   const usaLibrasFiltradas = tieneFiltroCiclo(filtros);
-  const [total, cabeceras, asignadas, pendientes, filtradas, boletas] = await Promise.all([
+  const periodo = mesResumen ? periodoResumenMensual(mesResumen) : null;
+  const whereMensual: Prisma.boleta_cosechaWhereInput | null = periodo
+    ? {
+        estado: { not: "ANULADA" },
+        fecha_envio: { gte: periodo.inicioUTC, lt: periodo.finUTC },
+      }
+    : null;
+  const [
+    total,
+    cabeceras,
+    asignadas,
+    pendientes,
+    filtradas,
+    boletas,
+    cabecerasMensuales,
+    asignadasMensuales,
+  ] = await Promise.all([
     prisma.boleta_cosecha.count({ where }),
     prisma.boleta_cosecha.aggregate({
       where,
@@ -233,8 +284,32 @@ async function consultarBoletas(filtros: FiltrosBoletaCosecha, paginar: boolean)
             take: filtros.limit,
           }
         : {}),
-      include: { empacadora: { select: { id: true, nombre: true } } },
+      include: {
+        empacadora: { select: { id: true, nombre: true } },
+        cosecha: {
+          select: {
+            ciclo_lote: {
+              select: {
+                cultivo: { select: { id: true, nombre: true, variedad: true } },
+              },
+            },
+          },
+        },
+      },
     }),
+    whereMensual
+      ? prisma.boleta_cosecha.aggregate({
+          where: whereMensual,
+          _count: { _all: true },
+          _sum: { libras: true, libras_rechazo: true },
+        })
+      : Promise.resolve(null),
+    whereMensual
+      ? prisma.cosecha.aggregate({
+          where: { boleta_cosecha: { is: whereMensual } },
+          _sum: { libras_campo: true },
+        })
+      : Promise.resolve(null),
   ]);
   const pageIds = boletas.map((boleta) => boleta.id);
   const [asignadasPorBoleta, filtradasPorBoleta] = await Promise.all([
@@ -268,12 +343,33 @@ async function consultarBoletas(filtros: FiltrosBoletaCosecha, paginar: boolean)
   const salida = boletas.map((boleta) => {
     const asignacion = asignaciones.get(boleta.id);
     const librasAsignadas = asignacion?.libras ?? new Prisma.Decimal(0);
+    const { cosecha, ...boletaSinDesgloses } = boleta;
+    const cultivos = Array.from(
+      new Map(
+        cosecha.map(({ ciclo_lote: { cultivo } }) => [
+          cultivo.id,
+          { id: cultivo.id, nombre: cultivo.nombre, variedad: cultivo.variedad },
+        ]),
+      ).values(),
+    );
+    const variedades = Array.from(new Set(cultivos.map((cultivo) => cultivo.variedad)));
     return {
-      ...boleta,
+      ...boletaSinDesgloses,
       empacadoraNombre: boleta.empacadora.nombre,
       librasAsignadas: numero(librasAsignadas),
       librasPendientes: numero(boleta.libras.minus(librasAsignadas)),
       totalCosechas: asignacion?.cortes ?? 0,
+      cultivos,
+      cultivoNombre: cultivos.length === 0
+        ? null
+        : cultivos.length === 1
+          ? cultivos[0].nombre
+          : "Varios",
+      variedadNombre: variedades.length === 0
+        ? null
+        : variedades.length === 1
+          ? variedades[0]
+          : "Varias",
       librasFiltradas: usaLibrasFiltradas
         ? numero(librasPorFiltro.get(boleta.id) ?? new Prisma.Decimal(0))
         : null,
@@ -299,6 +395,27 @@ async function consultarBoletas(filtros: FiltrosBoletaCosecha, paginar: boolean)
         ? numero(filtradas?._sum.libras_campo ?? new Prisma.Decimal(0))
         : null,
     },
+    ...(periodo &&
+    cabecerasMensuales &&
+    asignadasMensuales
+      ? {
+          resumenMensual: {
+            mes: periodo.mes,
+            inicio: periodo.inicio,
+            fin: periodo.fin,
+            totalBoletas: cabecerasMensuales._count._all,
+            totalLibras: numero(cabecerasMensuales._sum.libras ?? new Prisma.Decimal(0)),
+            totalLibrasPendientes: numero(
+              (cabecerasMensuales._sum.libras ?? new Prisma.Decimal(0)).minus(
+                asignadasMensuales._sum.libras_campo ?? new Prisma.Decimal(0),
+              ),
+            ),
+            totalLibrasRechazo: numero(
+              cabecerasMensuales._sum.libras_rechazo ?? new Prisma.Decimal(0),
+            ),
+          },
+        }
+      : {}),
     boletas: salida,
   };
 }
@@ -399,8 +516,8 @@ async function eliminarDesgloseEnTx(
 }
 
 export const boletasCosechaService = {
-  listar(filtros: FiltrosBoletaCosecha) {
-    return consultarBoletas(filtros, true);
+  listar(filtros: FiltrosBoletaCosecha, mesResumen: string) {
+    return consultarBoletas(filtros, true, mesResumen);
   },
 
   exportar(filtros: FiltrosBoletaCosecha) {
