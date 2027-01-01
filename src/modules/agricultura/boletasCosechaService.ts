@@ -29,7 +29,18 @@ export type CrearDesgloseInput = {
   observaciones?: string | null;
 };
 
-export type EditarBoletaCosechaInput = Partial<CrearBoletaCosechaInput>;
+export type ModoAjusteDesgloses = "NINGUNO" | "PROPORCIONAL" | "MANUAL";
+
+export type DesgloseManualInput = {
+  id: string;
+  librasCampo: number | string | Prisma.Decimal;
+  librasVendidas?: number | string | Prisma.Decimal | null;
+};
+
+export type EditarBoletaCosechaInput = Partial<CrearBoletaCosechaInput> & {
+  modoAjusteDesgloses?: ModoAjusteDesgloses;
+  desglosesManuales?: DesgloseManualInput[];
+};
 
 export type FiltrosBoletaCosecha = {
   page: number;
@@ -478,6 +489,87 @@ async function recalcularEstado(
   return { ...saldo, estado };
 }
 
+type DesgloseActual = {
+  id: string;
+  libras_campo: Prisma.Decimal;
+  libras_vendidas: Prisma.Decimal | null;
+};
+
+type AjusteDesglose = {
+  id: string;
+  libras_campo: Prisma.Decimal;
+  libras_vendidas: Prisma.Decimal | null;
+};
+
+function redondear2(value: number): Prisma.Decimal {
+  return new Prisma.Decimal(Math.round(value * 100) / 100).toDecimalPlaces(2);
+}
+
+function escalarProporcional(
+  valor: Prisma.Decimal,
+  factor: number,
+): Prisma.Decimal {
+  return redondear2(valor.toNumber() * factor);
+}
+
+/**
+ * Reparte fracciones de centésimo para que la suma de los desgloses cuadre
+ * exactamente con el total esperado (sin perder ni ganar libras). El residuo
+ * se aplica íntegro sobre el desglose con mayor `libras_campo`.
+ */
+function cuadrarResiduo(
+  ajustes: AjusteDesglose[],
+  esperado: Prisma.Decimal,
+): void {
+  if (ajustes.length === 0) return;
+  const suma = ajustes.reduce(
+    (acumulado, ajuste) => acumulado.plus(ajuste.libras_campo),
+    new Prisma.Decimal(0),
+  ).toDecimalPlaces(2);
+  const residuo = esperado.minus(suma);
+  if (residuo.isZero()) return;
+
+  let indiceMayor = 0;
+  for (let i = 1; i < ajustes.length; i += 1) {
+    if (ajustes[i].libras_campo.gt(ajustes[indiceMayor].libras_campo)) {
+      indiceMayor = i;
+    }
+  }
+  ajustes[indiceMayor].libras_campo = ajustes[indiceMayor].libras_campo
+    .plus(residuo)
+    .toDecimalPlaces(2);
+}
+
+/**
+ * Escala los desgloses de forma proporcional al cambio de `libras` de la
+ * boleta. Devuelve el detalle de cambios para auditoría.
+ */
+function calcularProporcional(
+  desgloses: DesgloseActual[],
+  totalAnterior: Prisma.Decimal,
+  nuevoTotal: Prisma.Decimal,
+): AjusteDesglose[] {
+  const factor = nuevoTotal.div(totalAnterior).toNumber();
+  const ajustes: AjusteDesglose[] = desgloses.map((desglose) => ({
+    id: desglose.id,
+    libras_campo: escalarProporcional(desglose.libras_campo, factor),
+    libras_vendidas:
+      desglose.libras_vendidas === null
+        ? null
+        : escalarProporcional(desglose.libras_vendidas, factor),
+  }));
+
+  const sumaAsignadaAnterior = desgloses.reduce(
+    (acumulado, desglose) => acumulado.plus(desglose.libras_campo),
+    new Prisma.Decimal(0),
+  );
+    // Si los desgloses sumaban exactamente las libras anteriores, la suma
+  // esperada es el nuevo total; si sobraba saldo, se respeta la proporción.
+  const esperado = escalarProporcional(sumaAsignadaAnterior, factor);
+  cuadrarResiduo(ajustes, esperado);
+  return ajustes;
+}
+
 async function eliminarDesgloseEnTx(
   tx: Prisma.TransactionClient,
   boletaId: string,
@@ -588,7 +680,8 @@ export const boletasCosechaService = {
     });
   },
 
-  async actualizar(id: string, input: EditarBoletaCosechaInput) {
+    async actualizar(id: string, input: EditarBoletaCosechaInput, usuarioId?: string) {
+    const modo = input.modoAjusteDesgloses ?? "NINGUNO";
     return prisma.$transaction(
       async (tx) => {
         const boleta = await tx.boleta_cosecha.findUnique({
@@ -600,19 +693,127 @@ export const boletasCosechaService = {
         }
         exigirBoletaEditable(boleta.estado);
 
-        const asignadas = await saldoDe(tx, id, boleta.libras);
-        const nuevasLibras = input.libras === undefined ? boleta.libras : decimal2(input.libras);
-        if (nuevasLibras.lt(asignadas.asignadas)) {
+        const desgloses = await tx.cosecha.findMany({
+          where: { boleta_cosechaid: id },
+          select: { id: true, libras_campo: true, libras_vendidas: true },
+        });
+        const totalAnterior = boleta.libras.toDecimalPlaces(2);
+        const nuevasLibras = input.libras === undefined ? totalAnterior : decimal2(input.libras);
+        const asignadasActuales = desgloses
+          .reduce(
+            (acumulado, desglose) => acumulado.plus(desglose.libras_campo),
+            new Prisma.Decimal(0),
+          )
+          .toDecimalPlaces(2);
+
+                let ajustes: AjusteDesglose[] = [];
+
+        if (desgloses.length > 0 && nuevasLibras.isZero()) {
           throw new CosechasError(
-            "Las libras de la boleta no pueden ser menores a las ya asignadas.",
-            409,
-            "BOLETA_LIBRAS_MENOR_A_ASIGNADO",
+            "No puedes dejar la boleta en 0 libras con desgloses asociados; edítalos o elimínalos manualmente.",
+            400,
+            "BOLETA_TOTAL_CERO_CON_DESGLOSES",
           );
         }
 
-        const data: Prisma.boleta_cosechaUncheckedUpdateInput = {
-          estado: estadoPorSaldo(asignadas.asignadas, nuevasLibras),
-        };
+        if (modo === "NINGUNO") {
+          if (nuevasLibras.lt(asignadasActuales)) {
+            throw new CosechasError(
+              `Las libras de la boleta (${nuevasLibras.toFixed(2)}) no pueden ser menores a las libras ya asignadas en los desgloses (${asignadasActuales.toFixed(2)}).`,
+              400,
+              "BOLETA_TOTAL_MENOR_A_DESGLOSADO",
+            );
+          }
+        } else if (modo === "PROPORCIONAL") {
+          if (
+            desgloses.length > 0 &&
+            input.libras !== undefined &&
+            !nuevasLibras.eq(totalAnterior) &&
+            totalAnterior.gt(0) &&
+            nuevasLibras.gt(0)
+          ) {
+            ajustes = calcularProporcional(desgloses, totalAnterior, nuevasLibras);
+          }
+        } else if (modo === "MANUAL") {
+          const manuales = input.desglosesManuales;
+          if (!Array.isArray(manuales)) {
+            throw new CosechasError(
+              "desglosesManuales es obligatorio cuando modoAjusteDesgloses es MANUAL.",
+              400,
+              "DESGLOSES_MANUALES_REQUERIDOS",
+            );
+          }
+          const porId = new Map(desgloses.map((desglose) => [desglose.id, desglose]));
+          const idsVistos = new Set<string>();
+          for (const manual of manuales) {
+            if (idsVistos.has(manual.id)) {
+              throw new CosechasError(
+                `El desglose ${manual.id} está duplicado en desglosesManuales.`,
+                400,
+                "DESGLOSE_DUPLICADO",
+              );
+            }
+            idsVistos.add(manual.id);
+            if (!porId.has(manual.id)) {
+              throw new CosechasError(
+                `El desglose ${manual.id} no pertenece a esta boleta.`,
+                400,
+                "DESGLOSE_NO_PERTENECE_A_BOLETA",
+              );
+            }
+          }
+
+          const manualPorId = new Map(manuales.map((manual) => [manual.id, manual]));
+          const sumaFinal = desgloses.reduce((acumulado, desglose) => {
+            const manual = manualPorId.get(desglose.id);
+            return acumulado.plus(
+              manual ? decimal2(manual.librasCampo) : desglose.libras_campo,
+            );
+          }, new Prisma.Decimal(0));
+
+          if (sumaFinal.gt(nuevasLibras)) {
+            throw new CosechasError(
+              `La suma de los desgloses (${sumaFinal.toFixed(2)}) excede las libras de la boleta (${nuevasLibras.toFixed(2)}).`,
+              400,
+              "BOLETA_SALDO_EXCEDIDO",
+            );
+          }
+
+          ajustes = manuales.map((manual) => {
+            const actual = porId.get(manual.id)!;
+            return {
+              id: manual.id,
+              libras_campo: decimal2(manual.librasCampo),
+              libras_vendidas:
+                manual.librasVendidas === undefined
+                  ? actual.libras_vendidas
+                  : decimalNullable(manual.librasVendidas) ?? null,
+            };
+          });
+        }
+
+        // Aplicación de los ajustes de desgloses.
+        for (const ajuste of ajustes) {
+          await tx.cosecha.update({
+            where: { id: ajuste.id },
+            data: {
+              libras_campo: ajuste.libras_campo,
+              libras_vendidas: ajuste.libras_vendidas,
+            },
+          });
+        }
+
+        const saldoFinal = await saldoDe(tx, id, nuevasLibras);
+        if (saldoFinal.pendientes.lt(0)) {
+          throw new CosechasError(
+            "El desglose excede las libras de la boleta.",
+            400,
+            "BOLETA_SALDO_EXCEDIDO",
+          );
+        }
+
+        const estadoFinal = estadoPorSaldo(saldoFinal.asignadas, nuevasLibras);
+        const data: Prisma.boleta_cosechaUncheckedUpdateInput = { estado: estadoFinal };
         if (input.empacadoraId !== undefined) data.empacadoraid = input.empacadoraId;
         if (input.numeroBoleta !== undefined) data.numero_boleta = normalizarNumeroBoleta(input.numeroBoleta);
         if (input.numeroEnvio !== undefined) data.numero_envio = normalizarTexto(input.numeroEnvio);
@@ -628,11 +829,43 @@ export const boletasCosechaService = {
           data.codigo_trazabilidad = normalizarTexto(input.codigoTrazabilidad);
         }
 
-        return tx.boleta_cosecha.update({
+        const boletaActualizada = await tx.boleta_cosecha.update({
           where: { id },
           data,
           include: { empacadora: true },
         });
+
+        await tx.auditoria.create({
+          data: {
+            usuarioid: usuarioId ?? null,
+            entidad: "boleta_cosecha",
+            entidadid: id,
+            accion: "ACTUALIZAR",
+            payload: {
+              modoAjusteDesgloses: modo,
+              antes: {
+                libras: totalAnterior.toNumber(),
+                estado: boleta.estado,
+                desgloses: desgloses.map((desglose) => ({
+                  id: desglose.id,
+                  librasCampo: desglose.libras_campo.toNumber(),
+                  librasVendidas: numeroNullable(desglose.libras_vendidas),
+                })),
+              },
+                            despues: {
+                libras: nuevasLibras.toNumber(),
+                estado: estadoFinal,
+                desgloses: (ajustes.length > 0 ? ajustes : desgloses).map((ajuste) => ({
+                  id: ajuste.id,
+                  librasCampo: ajuste.libras_campo.toNumber(),
+                  librasVendidas: numeroNullable(ajuste.libras_vendidas),
+                })),
+              },
+            },
+          },
+        });
+
+        return boletaActualizada;
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     );

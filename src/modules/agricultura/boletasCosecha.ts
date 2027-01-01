@@ -23,6 +23,7 @@ import {
 const router = Router();
 const ESTADOS = ["PENDIENTE", "DESGLOSADA", "LIQUIDADA", "ANULADA"] as const;
 const ESTADOS_CICLO = ["ABIERTO", "CERRADO"] as const;
+const MODOS_AJUSTE_DESGLOSES = ["NINGUNO", "PROPORCIONAL", "MANUAL"] as const;
 const ORDENES = [
   "fechaEnvio",
   "numeroBoleta",
@@ -204,12 +205,75 @@ function validarEdicionBoleta(body: Record<string, unknown>): EditarBoletaCosech
       "librasRechazo",
     );
   }
-  if (tieneCampo(body, "librasVendidas", "libras_vendidas")) {
+    if (tieneCampo(body, "librasVendidas", "libras_vendidas")) {
     input.librasVendidas = decimalOpcional(
       campo(body, "librasVendidas", "libras_vendidas"),
       "librasVendidas",
     );
   }
+  if (tieneCampo(body, "modoAjusteDesgloses", "modo_ajuste_desgloses")) {
+    const modo = campo(body, "modoAjusteDesgloses", "modo_ajuste_desgloses");
+    if (
+      typeof modo !== "string" ||
+      !MODOS_AJUSTE_DESGLOSES.includes(modo as (typeof MODOS_AJUSTE_DESGLOSES)[number])
+    ) {
+      throw new CosechasError(
+        "modoAjusteDesgloses debe ser NINGUNO, PROPORCIONAL o MANUAL.",
+        400,
+        "MODO_AJUSTE_INVALIDO",
+      );
+    }
+    input.modoAjusteDesgloses = modo as EditarBoletaCosechaInput["modoAjusteDesgloses"];
+  }
+
+  if (tieneCampo(body, "desglosesManuales", "desgloses_manuales")) {
+    const raw = campo(body, "desglosesManuales", "desgloses_manuales");
+    if (!Array.isArray(raw)) {
+      throw new CosechasError(
+        "desglosesManuales debe ser un arreglo.",
+        400,
+        "CAMPO_INVALIDO",
+      );
+    }
+    input.desglosesManuales = raw.map((item, indice) => {
+      if (typeof item !== "object" || item === null) {
+        throw new CosechasError(
+          `desglosesManuales[${indice}] debe ser un objeto.`,
+          400,
+          "CAMPO_INVALIDO",
+        );
+      }
+      const registro = item as Record<string, unknown>;
+      const id = registro.id;
+      if (typeof id !== "string" || !id.trim()) {
+        throw new CosechasError(
+          `desglosesManuales[${indice}].id es obligatorio.`,
+          400,
+          "CAMPO_REQUERIDO",
+        );
+      }
+      const librasCampo = decimalOpcional(
+        campo(registro, "librasCampo", "libras_campo"),
+        `desglosesManuales[${indice}].librasCampo`,
+      );
+      if (librasCampo === undefined || librasCampo === null) {
+        throw new CosechasError(
+          `desglosesManuales[${indice}].librasCampo es obligatorio.`,
+          400,
+          "CAMPO_REQUERIDO",
+        );
+      }
+      return {
+        id: id.trim(),
+        librasCampo,
+        librasVendidas: decimalOpcional(
+          campo(registro, "librasVendidas", "libras_vendidas"),
+          `desglosesManuales[${indice}].librasVendidas`,
+        ),
+      };
+    });
+  }
+
   if (Object.keys(input).length === 0) {
     throw new CosechasError("Envía al menos un campo editable.", 400, "CAMPOS_REQUERIDOS");
   }
@@ -301,9 +365,10 @@ router.post("/", authenticateToken, soloCosechas, async (req: AuthRequest, res) 
 
 router.patch("/:id", authenticateToken, soloCosechas, async (req: AuthRequest, res) => {
   try {
-    const boleta = await boletasCosechaService.actualizar(
+        const boleta = await boletasCosechaService.actualizar(
       req.params.id,
       validarEdicionBoleta((req.body ?? {}) as Record<string, unknown>),
+      req.user?.id,
     );
     return res.json({ ok: true, boleta });
   } catch (error) {
